@@ -26,8 +26,8 @@ def test_visual_change_with_screenshot_or_code_snippet_passes():
     ) == []
 
 
-def test_desktop_docs_and_package_json_do_not_require_visual_proof():
-    assert hygiene.evaluate_pr(["desktop/README.md", "desktop/package.json"], "Updated docs.", "docs/desktop") == []
+def test_web_docs_and_json_do_not_require_visual_proof():
+    assert hygiene.evaluate_pr(["src/freehand/web/README.md", "src/freehand/web/data.json"], "Updated docs.", "docs/web") == []
 
 
 def test_changelog_edit_reminded_except_on_release_branches():

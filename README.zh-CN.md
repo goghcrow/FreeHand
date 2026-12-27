@@ -55,8 +55,7 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 
 ## 安装
 
-支持平台：**macOS、Linux 和 Windows（预览版）**（也可在 WSL2 的 Linux 环境中运行）。桌面构建面向 macOS（Apple Silicon 和
-Intel）、Linux（x64）及 Windows（x64），构建说明见 [desktop/README.md](desktop/README.md)。
+支持平台：**macOS、Linux 和 Windows（预览版）**（也可在 WSL2 的 Linux 环境中运行）。
 
 在 macOS 或 Linux 上安装：
 
@@ -73,7 +72,6 @@ pip install freehand-ai
 
 **原生 Windows（预览版）：** 需要 Freehand 0.2.0 或更高版本。
 
-- **桌面版：** [安装 Windows x64 版](#windows-x64)，无需单独安装命令行工具。
 - **命令行和网页版：** 安装 [Git for Windows](https://git-scm.com/download/win) 和 [uv](https://docs.astral.sh/uv/)，
   在 PowerShell 中运行 `uv tool install --python 3.12 freehand-ai`，再用 `freehand doctor` 检查 Git Bash。
   如需从源码安装，请在仓库根目录运行 `.\install.ps1`。
@@ -99,44 +97,6 @@ freehand web              # 在浏览器中打开同样的会话
 ```
 
 全部命令、快捷键、斜杠命令和设置见 [docs/usage.md](docs/usage.md) 和 [docs/config.md](docs/config.md)（英文）。
-
-### 桌面应用（Beta）
-
-<p align="center">
-  <img src="docs/assets/desktop-demo.webp" width="900" alt="Freehand 桌面应用启动时播放 logo 动画，随后在 textkit 项目中输入“Add a word_count function to textkit.py, with tests.”，GPT-6-astra 阅读代码，添加函数和七个测试并运行，最后报告 12 个测试全部通过。">
-  <br>
-  <sub>桌面应用中的 GPT-6-astra，从启动开始录制，模型工作的 22 秒以 2 倍速播放。</sub>
-</p>
-
-桌面应用是可选的：文件、改动、Git 和终端都在对话旁边，并且与终端版共用同一套会话和设置，在一边开始的会话可以在另一边继续。
-
-在应用里登录，或使用 `freehand login`。更多说明见 [desktop/README.md](desktop/README.md)、
-[docs/web-ui.md](docs/web-ui.md) 和 [docs/workbench.md](docs/workbench.md)（英文）。
-
-#### Windows x64
-
-先安装 [Git for Windows](https://git-scm.com/download/win)，再从 [GitHub Releases](https://github.com/microsoft/FreeHand/releases)
-下载并运行 `Freehand-Setup-*.exe`，然后从开始菜单打开 **Freehand**。应用已包含命令行工具。预览版安装包未签名：如果被 SmartScreen
-拦截，请先用 `SHA256SUMS-desktop.txt` 核对文件，再选择**更多信息**和**仍要运行**。
-也可以[从源码构建](docs/windows.md#build-the-desktop-app)。
-
-#### macOS 和 Linux
-
-[GitHub Releases](https://github.com/microsoft/FreeHand/releases) 已提供未签名预览版安装包（macOS Apple Silicon
-`.dmg`/`.zip` 及 Linux `.AppImage`、`.deb` 与 `.rpm`）。由于正式的 Apple 签名公证安装包暂未发布，macOS 用户下载后请先将
-**Freehand.app** 拖入 **Applications**，首次打开前在终端执行一次以下命令解除隔离属性：
-
-```bash
-xattr -cr /Applications/Freehand.app
-```
-
-也可以从源码构建（需要 Node 22.12 及以上，以及按[安装](#安装)装好的 `freehand`）：
-
-```bash
-git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
-npm install
-npm run app        # 构建 desktop/dist/mac-arm64/Freehand.app；用 `npm start` 可以不构建直接运行
-```
 
 ## 理念
 

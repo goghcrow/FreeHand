@@ -229,7 +229,6 @@ def test_real_collection_partitions_every_test_once_including_custom_browser_fix
     assert core and browser and core.isdisjoint(browser)
     assert core | browser == all_tests
     assert any(node.startswith('tests/test_web_e2e_more.py::') for node in browser)
-    assert any(node.startswith('tests/test_desktop_notice_page.py::') for node in browser)
     assert any(node.startswith('tests/test_web_timeline.py::') for node in browser)
     for module in ('test_web_math_ui', 'test_web_feel', 'test_web_attachments'):
         imported_fixture_tests = {node for node in all_tests if node.startswith(f'tests/{module}.py::')}

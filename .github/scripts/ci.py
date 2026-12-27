@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 
-CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'install-script', 'desktop-dependencies')
+CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'install-script')
 # Of the 71 test jobs that failed from 23 to 25 December 2026, 62 had one failed test and none had more than three.
 # More failures than that in one run are treated as a real break and are not repeated.
 RETRY_LIMIT = 3

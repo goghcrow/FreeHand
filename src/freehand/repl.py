@@ -56,7 +56,7 @@ class JsonEvents:
             self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback"):
             self.emit({"type": kind, **data})
 
     def finish_line(self) -> None:
@@ -112,8 +112,6 @@ class PlainRenderer:
             self._say(f"[retry] {data.get('reason')} (waiting {data.get('wait_s')}s)")
         elif kind == "transport_fallback":
             self._say(f"[transport] {data.get('message')}")
-        elif kind == "compaction":
-            self._say(f"[compaction] {data.get('tokens_before')} -> {data.get('estimated_tokens_after')} tokens")
         elif kind == "error":
             self._say(f"[error] {data.get('message') or data}")
 

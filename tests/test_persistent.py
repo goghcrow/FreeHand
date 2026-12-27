@@ -118,27 +118,6 @@ def test_fail_closed_without_retry_or_tool_execution(tmp_path, monkeypatch, case
     assert sent == [1] and not agent.meta["tool_calls"]
 
 
-def test_compaction_keeps_cutoff_without_starting_another_clock(tmp_path, monkeypatch):
-    def user(text):
-        return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
-
-    server = FakeResponses([[say("checkpoint")], [say("done")]])
-    try:
-        h, mod = native(tmp_path, monkeypatch, server.url, compaction={"enabled": True, "threshold_tokens": 2000,
-                                                                     "keep_recent_tokens": 200})
-        agent = mod.Agent(h)
-        agent.start()
-        agent.items = [user("old user request\n" + "x" * 12000), DEADLINE,
-                       say("old progress\n" + "y" * 6000), user("recent request\n" + "z" * 1200)]
-        agent.save_transcript()
-        assert agent.run_turn() == ("done", "done")
-        summary, task = server.requests
-        assert not summary["tools"] and "reasoning" not in summary
-        assert task["input"].count(DEADLINE) == 1 and task["tools"][-1] == {"type": "clock"}
-    finally:
-        server.close()
-
-
 def test_unsupported_route_never_starts_a_request(tmp_path, monkeypatch):
     h = make_session(tmp_path, "https://gateway.example/v1", model=MODEL, reasoning_effort="persistent")
     agent = load_runtime(h).Agent(h)

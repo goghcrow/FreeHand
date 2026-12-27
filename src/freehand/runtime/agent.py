@@ -47,7 +47,6 @@ from typing import Any, Callable, Iterator, NamedTuple
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
-    from . import compaction as _compaction
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import osutil as _osutil
@@ -57,7 +56,6 @@ except ImportError:                    # run as a script (container mode): its o
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
-    import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import osutil as _osutil  # noqa: E402
@@ -85,6 +83,19 @@ NON_RETRYABLE_CODES = {
     "model_not_found", "content_policy_violation", "invalid_prompt", "reasoning_deadline_exceeded",
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
+
+
+def _is_overflow(exc: Any) -> bool:
+    body = str(getattr(exc, "body", ""))
+    if re.search(r"rate limit|too many requests|throttl", body, re.I):
+        return False
+    return (getattr(exc, "status", None) == 413 or getattr(exc, "code", None) == "context_length_exceeded"
+            or bool(re.search(r"context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|"
+                              r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
+                              r"maximum prompt length|exceeded model token limit|context window exceeds|"
+                              r"reduce the length of the messages|exceeds the available context size|"
+                              r"exceeded the model's context size", body, re.I)))
+
 
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
     return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
@@ -203,7 +214,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_output_tokens": None,
     "parallel_tool_calls": True,
     "keep_reasoning_items": True,
-    "compaction": dict(_compaction.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
     "cache_keepalive_s": 240,
@@ -789,9 +799,6 @@ class Agent:
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
-        self._compacting = False
-        self._summary_key = ""
-        self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
         self._cache_t0 = 0.0
@@ -928,8 +935,6 @@ class Agent:
 
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         self._check_cancel()
-        if self._compacting:
-            return
         if kind == "response.reasoning_summary_text.delta":
             self._summary += str(data.get("delta") or "")
         elif kind == "response.reasoning_summary_part.done" and self._summary:
@@ -956,7 +961,6 @@ class Agent:
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
-            _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
         except Exception as exc:  # noqa: BLE001
@@ -1246,7 +1250,7 @@ class Agent:
         self._response_started = False
         self._last_transport = "http"
         try:
-            out = self.provider.send(self._summary_request or self, token, kind)
+            out = self.provider.send(self, token, kind)
         except BaseException as exc:
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
@@ -1270,7 +1274,7 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 err = ModelError(exc.status, exc.body)
                 # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
-                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or _compaction.overflow(err) or attempt == limit:
+                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or _is_overflow(err) or attempt == limit:
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
                 if not self._backoff(wait, f"HTTP {exc.status}", attempt, exc.status, error_detail(exc.body),
@@ -1405,7 +1409,7 @@ class Agent:
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _is_overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
@@ -1509,7 +1513,6 @@ class Agent:
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
-                     **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
@@ -1526,122 +1529,6 @@ class Agent:
         if self.meta["cost_usd"] >= float(limit):
             return f"max_cost_usd={limit} reached"
         return None
-
-    def compaction_event(self, kind: str, **fields: Any) -> None:
-        self.journal(kind, **fields)
-        self.observe(kind, **fields)
-
-    def compact_context(self, *, force: bool = False) -> bool:
-        opts = _compaction.settings(self.cfg)
-        before = _compaction.context_tokens(self)
-        # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
-        # model that keeps its own context short never gets there. The person's start point is for opting in.
-        limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
-        if not force and (limit is None or before <= limit):
-            return False
-        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
-        if prepared is None:
-            return False
-        self._check_cancel()
-        # A follow-up may change the retained tail without changing the paid summary request at all.
-        summary_key = _compaction.fingerprint([self.provider.name, self.cfg.get("model"), self.cfg.get("api_base"),
-                                               prepared["previous"], prepared["history"], prepared["prefix"]])
-        if summary_key == self.meta.get("rejected_compaction"):
-            return False
-        original, original_cfg = self.items, self.cfg
-        last_context, context_est = self.meta["last_context_tokens"], self.context_est
-        original_sha = self.transcript_sha
-        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
-        self.observe("compaction_start", tokens_before=before, reason=reason)
-        summary = ""
-        try:
-            self._compacting = True
-            request = self._summary_request = _compaction.SummaryRequest(self)
-            parts = []
-            tasks = [(prepared["history"], prepared["previous"], False)]
-            if prepared["prefix"]:
-                tasks.append((prepared["prefix"], "", True))
-            for messages, previous, split in tasks:
-                if not messages and not previous:
-                    continue
-                # A split summary can have spent the budget on its first part.
-                if stop := self._budget_stop():
-                    raise ValueError(stop)
-                content = _compaction.prompt(messages, self.provider, previous, split)
-                request.items = [self.provider.user([{"type": "input_text", "text": content}])]
-                cap = int(original_cfg.get("max_output_tokens") or 16384)
-                window = original_cfg.get("context_window")
-                if window:
-                    cap = min(cap, int(window) - _compaction.estimate(request.items)
-                              - _compaction.estimate(request.prompt) - 1024)
-                if cap < 256:
-                    raise ValueError("not enough context space to generate a summary")
-                extra = dict(original_cfg.get("request_extra") or {})
-                for key in ("tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system",
-                            "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
-                            "response_format", "text"):
-                    extra.pop(key, None)
-                request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
-                               "parallel_tool_calls": True, "request_extra": extra}
-                resp = self.call_model()
-                self.account(resp)
-                self.meta["last_context_tokens"], self.context_est = last_context, context_est
-                _, calls, reply = self.provider.digest(resp, False)
-                if (resp.get("status") != "completed" or calls or not reply.strip()
-                        or resp.get("refusal") or resp.get("stop_reason") == "refusal"
-                        or any(p.get("type") == "refusal" for item in resp.get("output") or []
-                               if isinstance(item, dict) for p in item.get("content") or []
-                               if isinstance(p, dict))):
-                    raise ValueError("the summary was empty, incomplete, refused, or contained tool calls")
-                parts.append(("## Current Task (Early Messages)\n" if split else "") + reply.strip())
-            summary = "\n\n".join(parts)
-        except Cancelled:
-            raise
-        except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
-            # Keep the error out of model context; the person's original history remains authoritative.
-            error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
-            self.compaction_event("compaction_failed", error=error)
-            return False
-        finally:
-            self._compacting = False
-            self._summary_request = None
-            self.meta["last_context_tokens"], self.context_est = last_context, context_est
-            self.save_meta()
-        self._check_cancel()
-        # A recovery can replace content or remove fields in place. Keep the rollback history untouched.
-        kept = [item.copy() for item in prepared["kept"]]
-        if self.provider.name in (_providers.ANTHROPIC, _providers.RESPONSES):
-            # Signed thinking and encrypted reasoning belong to the prefix the summary replaced.
-            self.provider.strip_reasoning(kept)
-        replacement = [self.provider.user([{"type": "input_text", "text":
-                                           _compaction.PREFIX + summary + _compaction.SUFFIX}]), *kept]
-        if original_cfg.get("reasoning_effort") == "persistent":
-            deadline = latest_deadline(original)
-            if deadline and deadline not in kept:
-                replacement.insert(1, deadline)
-        if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
-            self.compaction_event("compaction_failed", error="the summary would not reduce the context")
-            return False
-        # A concurrent transcript edit must win over the summary of the old version.
-        self.load_transcript_if_edited()
-        if self.transcript_sha != original_sha:
-            self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
-            return False
-        archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
-        write_json(archive, {"items": original})
-        self.trace.edit(self.meta["turn"], "compaction", original, replacement)
-        self._summary_key = summary_key
-        self.items = replacement
-        self.request_ends = []
-        self.meta.pop("compaction_usage", None)
-        self.context_est = _compaction.context_tokens(self)
-        self.edited_pending = True
-        self.save_transcript()
-        self.save_meta()
-        self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
-                              old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
-        return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
     def out_path(self, k: int) -> Path:
@@ -1974,7 +1861,6 @@ class Agent:
         start_turn = self.meta["turn"]
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
-        rollback: tuple[list[dict[str, Any]], bool] | None = None
         while True:
             m = self.meta
             if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
@@ -1993,9 +1879,7 @@ class Agent:
             self.flush_notes()
             pending = self.take_pending()
             for text, images in pending:
-                message = self._append_user(text, images)
-                if rollback is not None:  # A message arrived while the forced summary was running.
-                    rollback[0].append(message.copy())
+                self._append_user(text, images)
             # Once a message is shown as delivered, a failed request must be resumable even after a restart.
             if pending:
                 self.save_transcript()
@@ -2004,13 +1888,6 @@ class Agent:
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
             m["turn"] += 1
-            if rollback is None:
-                # The last accepted file can predate queued input or an unverified edit. Compaction replaces the list.
-                before = self.items, self.edited_pending
-                if self.compact_context():
-                    rollback = before
-            if reason := self._budget_stop():
-                return "stopped_max_cost", reason
             if progress is not None:
                 note = progress.note()
                 if note:
@@ -2018,7 +1895,6 @@ class Agent:
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
             self.observe("model_call", turn=m["turn"])
-            checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
                 resp = self.call_model()
             except ModelError as exc:
@@ -2030,17 +1906,12 @@ class Agent:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
-                if _compaction.overflow(exc):
-                    if rollback is None and self.compact_context(force=True):
-                        rollback = before
-                        continue
+                if _is_overflow(exc):
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 last_good = self.state_dir / "transcript.last_good.json"
-                # Only a manual edit should revert immediately. A compacted tail may just need the same
-                # image, tool-pair or reasoning repair as an ordinary request, without paying for a new summary.
-                if rollback is None and self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
+                if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
                     self.items = json.loads(_osutil.read_text(last_good))["items"] + self._edit_tail
                     self._edit_tail = []
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
@@ -2078,40 +1949,17 @@ class Agent:
                     self.save_transcript()
                     self.save_meta()
                     continue
-                if rollback is not None and exc.rejects_transcript_edit():
-                    # Retrying the restored, over-threshold history would pay for the same summary again.
-                    self.meta["rejected_compaction"] = self._summary_key
-                    self.items, self.edited_pending = rollback
-                    if not self.edited_pending:
-                        self._edit_tail.clear()
-                    self.context_est = _compaction.context_tokens(self)
-                    self.journal("transcript_revert", reason="compaction", error=exc.body[:1500])
-                    self.save_transcript()
-                    self.save_meta()
-                    return "error", ("The service rejected the compacted conversation. Restored the original and "
-                                     "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 if exc.code == USAGE_LIMIT_CODE:
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
                                                    f"of it). Manage usage: {_auth.USAGE_URL}")
-                if exc.code == "context_length_exceeded" or re.search(
-                        r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
-                        r"exceeded the model's context size",
-                        exc.body, re.I):
-                    window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
-            self.meta.pop("rejected_compaction", None)
             self.edited_pending = False      # the API accepted what we sent
             self._edit_tail.clear()
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
             self.account(resp)
-            rollback = None
-            if checkpoint is not None:
-                self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
                 self.save_transcript()

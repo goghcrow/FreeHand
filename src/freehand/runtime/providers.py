@@ -361,12 +361,8 @@ class Responses:
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
         if persistent:
-            # A separate summary request must not start its own clock. The task replays its original cutoff.
-            if getattr(agent, "_compacting", False):
-                body.pop("reasoning")
-            else:
-                body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
-                body["tools"] = [*agent.tools, {"type": "clock"}]
+            body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+            body["tools"] = [*agent.tools, {"type": "clock"}]
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary") and "reasoning" in body:

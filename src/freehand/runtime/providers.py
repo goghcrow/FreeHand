@@ -47,7 +47,6 @@ except ImportError:                    # run as a script (container mode)
     import osutil as _osutil  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
-COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
 
@@ -1655,79 +1654,7 @@ class Anthropic:
             agent._check_cancel()
 
 
-class Copilot(Chat):
-    """Official SDK inference, using Chat-shaped editable history and Freehand-owned tool execution."""
-
-    name = COPILOT
-    api_base = "https://api.githubcopilot.com"
-    api_key_env = "COPILOT_GITHUB_TOKEN"
-
-    def __init__(self) -> None:
-        self.bridge = None
-        self._applied: tuple[Any, Any] | None = None
-        self._ceiling = 0
-
-    def apply_window(self, agent: Any) -> None:
-        cfg = agent.cfg
-        sample = agent.meta.get("copilot_window")
-        if not isinstance(sample, dict) or sample.get("model") != cfg.get("model"):
-            return
-        limit = sample.get("limit")
-        if type(limit) is not int or limit <= 0:
-            return
-        # A previous measurement must not become a permanent ceiling if the active tier changes.
-        if self._applied != (cfg["model"], cfg.get("context_window")):
-            configured = cfg.get("context_window")
-            try:
-                self._ceiling = int(configured) if not isinstance(configured, bool) else 0
-            except (TypeError, ValueError, OverflowError):
-                self._ceiling = 0
-        cfg["context_window"] = min(limit, self._ceiling) if self._ceiling > 0 else limit
-        self._applied = (cfg["model"], cfg["context_window"])
-
-    def close(self) -> None:
-        if self.bridge is not None:
-            self.bridge.close()
-
-    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
-        try:
-            from . import copilot
-        except ImportError:
-            import copilot
-        cfg = agent.cfg
-        if (cfg.get("gateway") or (cfg.get("api_base") or self.api_base).rstrip("/") != self.api_base
-                or cfg.get("auth") not in (None, "auto") or cfg.get("request_extra")
-                or cfg.get("max_output_tokens")):
-            raise HTTPStatusError(400, "Copilot uses the official SDK sign-in; custom endpoints, authentication "
-                                  "modes, request_extra and max_output_tokens are not supported.")
-        if self.bridge is None:
-            self.bridge = copilot.Bridge()
-        body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
-                "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
-        agent.sending(body, "items")
-        agent._last_transport = "copilot-sdk"
-        agent._resp = self.bridge
-
-        def notify(message: dict[str, Any]) -> None:
-            if message.get("event"):
-                agent._response_started = True
-                agent._on_stream(message["event"], message.get("data") or {})
-        try:
-            result = self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
-                                         check=agent._check_cancel)
-            limit = result.get("_provider_context_window")
-            if type(limit) is int and limit > 0 and cfg.get("model") == body["model"]:
-                agent.meta["copilot_window"] = {"model": body["model"], "limit": limit}
-                self.apply_window(agent)
-            return result
-        except copilot.CopilotError as exc:
-            agent._check_cancel()
-            raise HTTPStatusError(exc.status, str(exc)) from None
-        finally:
-            agent._resp = None
-
-
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic}
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
@@ -1942,10 +1869,8 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
     if src == dst and src in PROVIDERS:
         return items
-    to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
-               CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
-    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
-                 CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
+    to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses, CHAT: chat_to_responses}.get(src)
+    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic, CHAT: responses_to_chat}.get(dst)
     return from_resp(to_resp(items)) if to_resp and from_resp else None
 
 def get(name: str | None) -> Any:

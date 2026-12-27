@@ -1200,8 +1200,6 @@ class Agent:
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
-        if self.provider.name == _providers.COPILOT:
-            return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
         if mode == "google":
             return _auth.google_token(force_refresh), "google"
@@ -1328,8 +1326,6 @@ class Agent:
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
-        if status == 401 and self.provider.name == _providers.COPILOT:
-            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
             if not chatgpt and not env:
                 # nothing was sent to refuse: the provider's own key stays with the provider's own address
@@ -1509,8 +1505,7 @@ class Agent:
                          cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None)
             return
         m["model_calls"] += 1
-        context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
-        m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
+        m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
@@ -1825,8 +1820,6 @@ class Agent:
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
         used = m["last_context_tokens"]
-        if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:
-            used = self.context_est
         return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
                 f"{(now() - m['t0']) / 60:.1f} min elapsed")
@@ -1850,8 +1843,6 @@ class Agent:
         if hasattr(previous, "close"):
             previous.close()
         self.provider = _providers.get(self.cfg.get("provider"))
-        if self.provider.name == _providers.COPILOT:
-            self.provider.apply_window(self)
         self.load_prompt()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
         if resumed:
@@ -2164,7 +2155,6 @@ class Agent:
             empty_replies = 0
             if progress is not None:
                 progress.observe(reply)
-            response_start = len(self.items)
             self.items.extend(new_items)
             if resp.get("status") == "incomplete":
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
@@ -2200,9 +2190,6 @@ class Agent:
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
-            # The next disposable session imports the new tool output too. Keep this estimate out of billing.
-            if calls and self.cfg.get("provider") == _providers.COPILOT:
-                self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             if prune is not None:
                 new_ids = {

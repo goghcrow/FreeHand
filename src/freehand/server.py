@@ -579,12 +579,6 @@ class Hub:
         rows = [{"id": "chatgpt", "label": "ChatGPT", "present": signed_in, "source": "sign-in" if signed_in else "",
                  "detail": str(acct.get("email") or acct.get("plan") or "") if signed_in else "", "primary": True}]
         rows[0]["name"] = "ChatGPT"
-        from freehand.runtime import copilot
-        ready = copilot.ready()
-        rows.append({"id": "copilot", "name": "GitHub Copilot", "label": "GitHub Copilot",
-                     "present": ready, "source": "sign-in" if ready else "",
-                     "detail": copilot.cached_status().get("login", ""), "provider": providers.COPILOT,
-                     "primary": True})
         saved = store.api_keys()
         for name, (label, prov, env) in KEYS.items():
             source = "environment" if os.environ.get(env) else "saved" if saved.get(env) else ""
@@ -610,8 +604,6 @@ class Hub:
         except Exception:                       # a provider this version does not know: not one of the rows
             return None
         base = str(s.get("api_base") or own).rstrip("/")
-        if name == providers.COPILOT:
-            return "copilot"
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
         return session.service_of(name, base)
@@ -643,8 +635,7 @@ class Hub:
             raise ApiError(400, "No key was given.")
         _, provider, env = KEYS[service]
         store = auth.Store()
-        from freehand.runtime import copilot
-        others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
+        others = store.has_login() or any(providers.api_key(v[2]) for v in KEYS.values())
         preset = self.preset(service) if make_default or not others else None
         store.set_api_key(env, key.strip())
         if preset is not None:
@@ -652,9 +643,6 @@ class Hub:
 
     def use_service(self, service: str) -> None:
         """Make an already-configured built-in service (or chatgpt) the default for new sessions."""
-        if service == "copilot":
-            session.set_default_provider(providers.COPILOT)
-            return
         if service == "chatgpt":
             session.set_default_provider(providers.RESPONSES, self.preset(service))
             return
@@ -679,53 +667,10 @@ class Hub:
         store = auth.Store()
         if service in KEYS:
             store.set_api_key(KEYS[service][2], None)
-        elif service == "copilot":
-            from freehand.runtime import copilot
-            try:
-                copilot.invoke("logout")
-            except copilot.CopilotError as exc:
-                raise ApiError(400, str(exc)) from None
         elif service == "chatgpt":
             auth.logout(store)
         else:
             raise ApiError(400, "There is no such credential.")
-
-    def sign_in_copilot(self, allow_plaintext: bool = False) -> dict[str, Any]:
-        from freehand.runtime import copilot
-        if not copilot.available():
-            raise ApiError(400, copilot.install_hint())
-        if not allow_plaintext:
-            # Nothing is started: the page asks first, so that no device code is issued for a sign-in that the
-            # runtime, its keychain turned off, could then only keep in a file the person never agreed to.
-            return {"service": "copilot", "consent": str(copilot.storage()), "url": None, "code": None,
-                    "error": None, "done": False}
-        state: dict[str, Any] = {"url": None, "code": None, "error": None, "done": False, "service": "copilot"}
-        ready = threading.Event()
-
-        def notify(message: dict) -> None:
-            if message.get("login"):
-                state.update(message["login"])
-                ready.set()
-
-        def run() -> None:
-            try:
-                result = copilot.invoke("login", notify=notify, timeout=600, data={"allow_plaintext": True})
-                if not result.get("authenticated"):
-                    raise copilot.CopilotError("GitHub Copilot sign-in was not completed.")
-                state["done"] = True
-            except copilot.CopilotError as exc:
-                state["error"] = str(exc)
-            except Exception:
-                state["error"] = "Could not sign in with GitHub Copilot. Check the SDK installation and network."
-            finally:
-                ready.set()
-        with self._signin_lock:
-            if self.signin.get("service") == "copilot" and not (self.signin.get("done") or self.signin.get("error")):
-                return dict(self.signin)
-            self.signin = state
-        threading.Thread(target=run, name="freehand-copilot-signin", daemon=True).start()
-        ready.wait(1)
-        return dict(state)
 
     def sign_in(self) -> dict[str, Any]:
         """Start the ChatGPT sign-in: the browser part happens at the address returned, and settings() says when
@@ -1341,8 +1286,6 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "login"]:
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}
-            if data.get("service") == "copilot":
-                return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),
                          make_default=bool(data.get("default")))
             return hub.settings(hub.location(data))

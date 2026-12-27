@@ -80,7 +80,7 @@
     "footer_command": { "$ref": "#/properties/status_line" },
     "provider": {
       "description": "API for new sessions.",
-      "enum": ["openai-responses", "anthropic", "openai-chat", "copilot"], "default": "openai-responses"
+      "enum": ["openai-responses", "anthropic", "openai-chat"], "default": "openai-responses"
     },
     "model": { "description": "Model ID for new sessions on the selected provider.", "type": "string" },
     "reasoning_effort": {

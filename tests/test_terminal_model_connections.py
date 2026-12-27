@@ -12,7 +12,6 @@ import pytest
 
 from fake_providers import FakeChat
 from freehand import connections, session, ui
-from freehand.runtime import copilot
 from freehand.runtime.agent import Agent
 from repl_driver import Driver, wait_until
 
@@ -166,24 +165,6 @@ def test_deleted_connection_is_reported_without_replacing_the_session(tmp_path):
         assert "Connection not found" in drv.out
         assert drv.app.dir == before and before.exists()
         assert session.read_settings()["active_connection"] == "current"
-    finally:
-        drv.quit()
-
-
-def test_signed_in_copilot_is_offered_even_when_current_discovery_returns_nothing(tmp_path, monkeypatch):
-    saved_connections()
-    monkeypatch.setattr(copilot, "ready", lambda: True)
-    monkeypatch.setattr(copilot, "available", lambda: True)
-    cid = connections.mutate({"name": "GitHub Copilot", "config": {"provider": "copilot"}})["id"]
-    connections.mutate({"operation": "models", "id": cid, "models": ["copilot-only"]})
-    drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
-    try:
-        monkeypatch.setattr(drv.app, "models", lambda: [])
-        choose(drv, "copilot-only\r")
-        cfg = drv.app.agent.cfg
-        assert cfg["connection_id"] == cid and cfg["provider"] == "copilot"
-        assert cfg["model"] == "copilot-only" and cfg["auth"] == "auto"
-        assert cfg["gateway"] is None and cfg["request_extra"] is None and cfg["max_output_tokens"] is None
     finally:
         drv.quit()
 

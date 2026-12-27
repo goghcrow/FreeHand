@@ -1,11 +1,11 @@
-"""Tests for the minimal kernel CLI, headless (-p / --json), plain REPL, hooks, and connections."""
+"""Tests for the minimal kernel CLI, headless (-p / --json), plain REPL, and hooks."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
 from fakes import FakeResponses, call, say
-from freehand import cli, connections, repl, session
+from freehand import cli, repl, session
 
 
 def test_headless_print_and_continue_and_json_events(tmp_path, monkeypatch, capsys):
@@ -72,19 +72,6 @@ def test_plain_repl_turn_and_slash_commands(tmp_path, monkeypatch, capsys):
         assert "Forked into " in out
     finally:
         srv.close()
-
-
-def test_connections_validate_and_mutate_without_workbench(tmp_path):
-    cid = connections.mutate({
-        "name": "Local",
-        "config": {"provider": "openai-chat", "api_base": "http://127.0.0.1:8080/v1",
-                   "auth": "none", "model": "demo"},
-        "default": True,
-    })["id"]
-    state = connections.overview()
-    assert state["active"] == cid
-    cfg = session.new_config(tmp_path, interactive=True)
-    assert cfg["provider"] == "openai-chat" and cfg["model"] == "demo"
 
 
 def test_doctor_sessions_trace_and_gc(tmp_path, monkeypatch, capsys):

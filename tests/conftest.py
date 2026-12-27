@@ -47,8 +47,6 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEHAND_HOME", str(home))
     monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setattr("freehand.session.auto_titles", lambda: False)
-    monkeypatch.setattr("freehand.session.CATALOG_AUTO", False)
     return home
 
 

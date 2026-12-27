@@ -252,7 +252,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_models(args: argparse.Namespace) -> int:
-    from freehand import connections, session
+    from freehand import session
     if getattr(args, "sync", False):
         try:
             count = session.sync_catalog(url=args.catalog_url or None)
@@ -266,13 +266,6 @@ def cmd_models(args: argparse.Namespace) -> int:
     name = args.provider or settings.get("provider") or providers.RESPONSES
     prov = providers.get(name)
     mine = (settings.get("provider") or providers.RESPONSES) == name
-    if not args.provider:
-        cfg = session.new_config(Path.cwd(), interactive=False)
-        saved = connections.saved_models(cfg)
-        if saved is not None:
-            for slug in saved:
-                print(slug)
-            return 0
     if gw:
         key = providers.request_key(str(gw.get("api_key_env") or ""))
         models = auth.list_models(key, str(gw["api_base"]))

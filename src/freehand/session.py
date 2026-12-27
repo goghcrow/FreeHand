@@ -131,7 +131,6 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "minimax-m3.1-flash": 1048576, "mistral-large-4": 1048576, "mistral-large-4-0": 1048576,
                    "devstral-2512": 262144, "gpt-oss-120b": 131072,
                    "grok-4.7": 500000, "grok-4.6": 500000, "grok-4.5": 500000, "grok-4": 256000}
-MODELS_TTL_S = 24 * 3600
 
 
 def sessions_dir() -> Path:
@@ -229,17 +228,6 @@ def write_settings(data: dict[str, Any]) -> None:
     _atomic_write_json(settings_path(), data)
 
 
-CONNECTION_SETTINGS = ("provider", "gateway", "reasoning_effort", *PROVIDER_SETTINGS)
-
-
-def sync_connection(data: dict[str, Any]) -> None:
-    """Keep the active profile in step with older CLI and Advanced settings writers."""
-    cid = data.get("active_connection")
-    profiles = data.get("connections", {})
-    if cid and isinstance(profiles, dict) and isinstance(profiles.get(cid), dict):
-        profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
-
-
 def synced_efforts() -> dict[str, dict[str, str]]:
     """The levels a catalog sync stored, validated once per version of the catalog."""
     return models_cache().get("efforts", {})
@@ -317,88 +305,28 @@ def save_setting(key: str, value: Any) -> None:
     with _settings_lock():
         data = read_settings()
         data[key] = value
-        sync_connection(data)
         write_settings(data)
 
 
-def additional_directories(project: Path, settings: dict[str, Any] | None = None) -> list[Path]:
-    """Folders the person added for file completion in this project, including any now missing."""
-    saved = (load_settings() if settings is None else settings).get("additional_directories")
-    paths = saved.get(str(project.resolve())) if isinstance(saved, dict) else None
-    if not isinstance(paths, list):
-        return []
-    return list(dict.fromkeys(Path(p) for p in paths if isinstance(p, str) and Path(p).is_absolute()))
-
-
-def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool = False) -> list[Path]:
-    """Change the person's file picker without loading configuration from the added folder."""
-    raw = raw.strip()
-    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
-        raw = raw[1:-1]
-    if not raw:
-        raise ValueError("Which folder?")
-    try:
-        path = Path(os.path.abspath(cwd / Path(raw).expanduser()))
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise ValueError(f"Cannot resolve {raw}: {exc}") from None
-    try:
-        target = path.resolve()
-        if not remove and not target.is_dir():
-            raise ValueError(f"{target} is not a folder.")
-    except (OSError, RuntimeError) as exc:
-        if not remove:
-            raise ValueError(f"Cannot resolve {raw}: {exc}") from None
-        target = path
-    if not remove and target == project.resolve():
-        raise ValueError("That is already the project folder.")
-    with _settings_lock():
-        data = read_settings()
-        saved = data.get("additional_directories")
-        saved = dict(saved) if isinstance(saved, dict) else {}
-        paths = additional_directories(project, data)
-        if remove:
-            # A saved folder may now be a link to another entry. Prefer the exact saved path.
-            entry = path if path in paths else target
-            if entry in paths:
-                paths.remove(entry)
-        elif target not in paths:
-            paths.append(target)
-        key = str(project.resolve())
-        if paths:
-            saved[key] = [str(p) for p in paths]
-        else:
-            saved.pop(key, None)
-        data["additional_directories"] = saved
-        write_settings(data)
-    return paths
-
-
-def file_search_roots(cwd: Path, project: Path | None) -> list[Path]:
-    roots = [cwd]
-    for path in additional_directories(project) if project is not None else []:
-        try:
-            # A deleted folder or one replaced with a symlink should not silently point the picker elsewhere.
-            if path not in roots and path.is_dir() and path.resolve() == path:
-                roots.append(path)
-        except (OSError, RuntimeError, ValueError):
-            pass
-    return roots
+def _provider_identity(config: dict[str, Any]) -> tuple[Any, ...]:
+    name = config.get("provider") or providers.RESPONSES
+    prov = providers.get(name)
+    base = str(config.get("api_base") or prov.api_base).rstrip("/")
+    mode = config.get("auth") or "auto"
+    if mode == "auto" and (name != providers.RESPONSES or base != prov.api_base.rstrip("/")):
+        mode = "api_key"
+    return (name, base, providers.key_env(config, prov) or "", mode, config.get("gateway"))
 
 
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
-    """A model selected in an older connection must not overwrite a different new-session default."""
+    """A model selected in an older provider config must not overwrite a different new-session default."""
     with _settings_lock():
         data = read_settings()
-        if data.get("active_connection") and config.get("connection_id") != data["active_connection"]:
-            return
         if config.get("gateway") != data.get("gateway"):
             return
-        if not config.get("gateway"):
-            from freehand.connections import identity
-            if identity(config) != identity(data):
-                return
+        if not config.get("gateway") and _provider_identity(config) != _provider_identity(data):
+            return
         data[key] = value
-        sync_connection(data)
         write_settings(data)
 
 
@@ -443,27 +371,22 @@ def service_settings(service: str, places: dict[str, str] | None = None, model: 
             **({"model": model} if model else {})}
 
 
-def service_of(provider: str, api_base: str) -> str | None:
-    """The preset an address belongs to, in whichever region it names; None for an address of the person's own."""
-    base = str(api_base or "").rstrip("/")
-    for name, spec in SERVICES.items():
-        own = str(spec.get("api_base") or providers.get(spec["provider"]).api_base).rstrip("/")
-        pattern = re.escape(own)
-        for place, (allowed, _) in PLACES.items():
-            pattern = pattern.replace(re.escape("{" + place + "}"), allowed.pattern)
-        if spec["provider"] == provider and re.fullmatch(pattern, base):
-            return name
-    return None
-
-
 def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list[str]:
     """Make *name* the provider of new sessions (with optional preset keys like api_base / api_key_env / model).
-    Prior connections are retained as profiles; removed active keys are returned for the CLI notice."""
-    from freehand import connections
+    Removed provider-specific keys are returned for the CLI notice."""
+    extra = {k: v for k, v in (extra or {}).items() if v is not None}
     with _settings_lock():
         data = read_settings()
-        updated, dropped = connections.switch_provider(data, name, extra or {})
-        write_settings(updated)
+        target = {"provider": name, **extra}
+        changed = _provider_identity(target) != _provider_identity(data)
+        dropped = [k for k in PROVIDER_SETTINGS if k in data and k not in extra] if changed else []
+        if changed:
+            for k in PROVIDER_SETTINGS:
+                data.pop(k, None)
+            data.pop("gateway", None)
+        data["provider"] = name
+        data.update(extra)
+        write_settings(data)
         return dropped
 
 
@@ -638,57 +561,6 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
     return len(updates)
 
 
-CATALOG_TTL_S = 24 * 3600                            # prices and windows of new models arrive within a day
-CATALOG_RETRY_S = 3600                               # offline or blocked: not asked again at every start
-CATALOG_AUTO = True                                  # off in tests: nothing there may reach the network
-_catalog_lock = threading.Lock()
-_catalog_job: threading.Thread | None = None
-
-
-def catalog_due() -> bool:
-    """Whether the catalog is to be read again: it is set (`model_catalog_url` null turns it off), the copy is a
-    day old, and the last attempt that failed is an hour ago."""
-    if not load_settings().get("model_catalog_url", DEFAULT_CATALOG_URL):
-        return False
-    cache, now = models_cache(), time.time()
-
-    def since(key: str) -> float:
-        return now - float(cache.get(key) or 0) if isinstance(cache.get(key), (int, float)) else now
-
-    return since("catalog_synced") > CATALOG_TTL_S and since("catalog_tried") > CATALOG_RETRY_S
-
-
-def sync_catalog_later() -> threading.Thread | None:
-    """Sync the catalog in the background where it is due, so that a model newer than this release has its price
-    and context window without `freehand models --sync`. It never holds up a start, and a failure is silent:
-    the built-in table and the last copy stay in use."""
-    global _catalog_job
-    with _catalog_lock:
-        if not CATALOG_AUTO or (_catalog_job and _catalog_job.is_alive()) or not catalog_due():
-            return None
-
-        def work() -> None:
-            try:
-                done = sync_catalog(timeout=10)
-            except Exception:  # noqa: BLE001  (offline, blocked or not JSON)
-                done = 0
-            if not done:
-                try:
-                    with _settings_lock():
-                        _atomic_write_json(auth.home() / "models.json",
-                                           {**models_cache(), "catalog_tried": time.time()})
-                except OSError:
-                    pass
-
-        _catalog_job = threading.Thread(target=work, name="freehand-catalog", daemon=True)
-        _catalog_job.start()
-        return _catalog_job
-
-
-def models_stale() -> bool:
-    return time.time() - float(models_cache().get("fetched") or 0) > MODELS_TTL_S
-
-
 def context_window(model: str, *, cache: dict[str, Any] | None = None) -> int | None:
     known = (models_cache().get("models") or {}) if cache is None else cache
     cached = modelmetadata.clean(known.get(model))
@@ -696,16 +568,6 @@ def context_window(model: str, *, cache: dict[str, Any] | None = None) -> int | 
     return (cached.get("context_window") or CONTEXT_WINDOWS.get(model)
             or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
             or modelmetadata.lookup(model).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
-
-
-def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[str, Any]:
-    known = (models_cache().get("models") or {}) if cache is None else cache
-    metadata = modelmetadata.lookup(model) or modelmetadata.lookup(base_model(model))
-    metadata.update(modelmetadata.clean(known.get(model)))
-    window = context_window(model, cache=known)
-    if window:
-        metadata["context_window"] = window
-    return modelmetadata.clean(metadata)
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -736,7 +598,6 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         # Someone is watching: tell them what is happening unless they said no. Headless runs keep the runtime's off.
         config.setdefault("progress_updates", True)
     config["gateway"] = gw
-    config["connection_id"] = settings.get("active_connection") or "current"
     config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
                                 ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
                                  "request_extra", "service_tier")}
@@ -752,39 +613,23 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     return config
 
 
-def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+def create(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None, project: bool = True) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
-    if cwd is None:
-        project = False
-        # Outside the session: trashing its conversation must not remove files a branch still works on.
-        cwd = (auth.home() / "workspaces" / sid).resolve()
-        cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
-    # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
-    trusted_in = Path(worktree["project"]) if worktree else cwd
-    config.setdefault("project_instructions", trust(trusted_in) is True if project else False)
+    config.setdefault("project_instructions", trust(cwd) is True if project else False)
     if not project:
         config.update(workdir=str(cwd), project_instructions=False)
     (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
     info = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
-    if worktree and project:
-        info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
-                                                                 for k in ("branch", "base")})
     (d / "session.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
     return d
-
-
-def project_path(info: dict[str, Any]) -> str | None:
-    """The selected folder, not the working directory; older sessions were always started in a project."""
-    return info.get("project", info.get("cwd"))
 
 
 def _header(d: Path) -> dict[str, Any]:
@@ -883,60 +728,6 @@ def _stamp(path: Path) -> tuple[int, int, int, int] | None:
     return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-class _SidebarEntry:
-    def __init__(self, d: Path, stamp: tuple[int, ...]) -> None:
-        self.stamp = stamp
-        self.header = _header(d)
-        self.files: tuple[Any, ...] = ()
-        self.summary: dict[str, Any] = {}
-
-    def read(self, d: Path) -> dict[str, Any]:
-        files = (_stamp(d / ".state" / "meta.json"), _stamp(d / "messages.json"),
-                 None if self.header.get("title") else _stamp(d / "transcript.json"))
-        if files != self.files:
-            summary = _details(d, self.header.copy())
-            summary.pop("meta")       # the sidebar needs the turn count, not the full run metadata
-            self.summary, self.files = summary, files
-        return self.summary
-
-
-class SidebarIndex:
-    """Per server. Check files even on a hit: another window, the CLI or trash can change them outside the hub."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._entries: dict[Path, _SidebarEntry] = {}
-
-    def read(self, include: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
-        root = sessions_dir()
-        found = []
-        with self._lock:              # share cold reads without holding the hub's controller lock
-            entries = {}
-            if not root.is_dir():
-                self._entries.clear()
-                return []
-            with os.scandir(root) as dirs:
-                paths = [Path(item.path) for item in dirs if item.is_dir()]
-            for d in paths:
-                stamp = _stamp(d / "session.json")
-                if not stamp:
-                    continue
-                entry = self._entries.get(d)
-                if not entry or entry.stamp != stamp:
-                    entry = _SidebarEntry(d, stamp)
-                entries[d] = entry
-                if not include(entry.header):
-                    continue
-                try:
-                    s = entry.read(d)
-                except FileNotFoundError:        # moved to trash during this scan
-                    continue
-                if s.get("turns") or s.get("has_messages"):
-                    found.append(s)
-            self._entries = entries
-        return found
-
-
 def matching_sessions(prefix: str) -> list[Path]:
     root = sessions_dir()
     return [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []
@@ -977,11 +768,11 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
         items = _transcript_items(d)
     src = info(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
-                 project=project_path(src) is not None)
-    for name in ("config.json", "prompt.md", "snapshots.json"):
+                 project=src.get("project", src.get("cwd")) is not None)
+    for name in ("config.json", "prompt.md"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
-    for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
+    for name in ("images", imagefiles.DIRECTORY):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
@@ -1016,66 +807,21 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 
 
 @contextlib.contextmanager
-def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
+def locked(d: Path) -> Iterator[None]:
+    """Keep the session idle: refuse to enter while another Freehand turn holds session.lock."""
     if not osutil.can_lock():
         yield
         return
-    # Validate the session itself even when Windows keeps the locks outside the directory being moved.
-    lock = safepath.check_within(sessions_dir(), d / ".state" / name)
-    if osutil.WINDOWS:
-        lock = session_lock_path(d)
-        if name == "checkpoint.lock":
-            lock = lock.with_suffix(".checkpoint.lock")
-        lock = safepath.check_within(auth.home(), lock)
-        if osutil.is_link(lock):
-            raise safepath.OutsideRoot(f"{lock} is a link")
+    lock = safepath.check_within(sessions_dir(), d / ".state" / "session.lock")
     lock.parent.mkdir(exist_ok=True)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(lock, flags, 0o600), "r+") as f:
         try:
-            osutil.lock(f, exclusive=not shared, blocking=False)
+            osutil.lock(f, exclusive=True, blocking=False)
         except BlockingIOError:
-            if name == "checkpoint.lock":
-                raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.") from None
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                "first") from None
         yield
-
-
-def checkpointing(d: Path) -> contextlib.AbstractContextManager[None]:
-    # Several text turns can finish before their checkpoints. Don't block the next model call.
-    return _file_lock(d, "checkpoint.lock", shared=True)
-
-
-@contextlib.contextmanager
-def locked(d: Path) -> Iterator[None]:
-    """Keep the session idle, including checkpoint callbacks still writing after a text reply."""
-    with _file_lock(d, "session.lock"), _file_lock(d, "checkpoint.lock"):
-        yield
-
-
-def session_lock_path(d: Path) -> Path:
-    """The file a turn in session *d* holds locked while it runs (see osutil.session_lock_path)."""
-    return osutil.session_lock_path(d, auth.home())
-
-
-def trash(d: Path) -> Path:
-    """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
-    not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    with locked(d):
-        return _move_to_trash(d)
-
-
-def _move_to_trash(d: Path) -> Path:
-    import shutil
-    target = auth.home() / "trash" / d.name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        target = target.with_name(f"{d.name}-{int(time.time())}")
-    # Write the timestamp before the session becomes visible to gc.
-    (d / TRASHED_AT).touch()
-    shutil.move(str(d), str(target))
-    return target
 
 
 def set_title(d: Path, title: str) -> None:
@@ -1083,72 +829,6 @@ def set_title(d: Path, title: str) -> None:
     data = json.loads(osutil.read_text(path))
     data["title"] = title
     _atomic_write_json(path, data)
-
-
-TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most "
-                "six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not "
-                "call a tool.")
-
-
-def auto_titles() -> bool:
-    return load_settings().get("session_titles", "auto") != "off"
-
-
-def auto_title(d: Path) -> str | None:
-    """Name a session after its first exchange, with one small call to its own model, and keep the name. Nothing is
-    done when the person named it already, or when the call fails: the first line of their message stays the name.
-    The model of the session never sees this call, and its tokens are not in the session's cost."""
-    import tempfile
-
-    from freehand.runtime.agent import Agent
-    if json.loads(osutil.read_text((d / "session.json"))).get("title"):
-        return None
-    asked = said = ""
-    jp = d / "journal.jsonl"
-    if jp.exists():
-        for line in osutil.read_text(jp).splitlines():
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            if not asked and ev.get("kind") == "user" and not ev.get("queued"):
-                asked = str(ev.get("text") or "").strip()
-            elif not said and ev.get("kind") == "assistant" and ev.get("text"):
-                said = str(ev.get("text") or "").strip()
-            if asked and said:
-                break
-    if not asked:
-        return None
-    cfg = json.loads(osutil.read_text((d / "config.json")))
-    with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
-        h = Path(td) / "title"
-        h.mkdir()
-        cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False})
-        (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8", newline="\n")
-        agent = Agent(h)
-        agent.log_to_stderr = False
-        try:
-            agent.start()
-            text = f"The person wrote:\n{asked[:2000]}" + (f"\n\nThe reply began:\n{said[:1000]}" if said else "")
-            agent.items = [agent.provider.user([{"type": "input_text", "text": text}])]
-            _, calls, reply = agent.provider.digest(agent.call_model(), False)
-        except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
-            return None
-    title = clean_title(reply)
-    if not title or calls or json.loads(osutil.read_text((d / "session.json"))).get("title"):
-        return None                                   # named by the person meanwhile: theirs stays
-    set_title(d, title)
-    return title
-
-
-def clean_title(reply: str) -> str:
-    line = next((x for x in (reply or "").strip().splitlines() if x.strip()), "")
-    for _ in range(2):                                # **Title: "x"**: the wrapping, the label, the wrapping again
-        line = line.strip().lstrip("#").strip().strip("*_`\"'“”‘’「」『』").strip()
-        line = re.sub(r"^(title|标题)\s*[:：]\s*", "", line, flags=re.I)
-    return line.rstrip(".。!！").strip()[:80]
 
 
 def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:

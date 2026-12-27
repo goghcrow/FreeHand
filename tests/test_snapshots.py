@@ -429,31 +429,6 @@ def test_an_interrupted_index_write_keeps_the_previous_checkpoints(tmp_path, mon
     assert not list(snaps.index.parent.glob(".snapshots.json.*.tmp"))
 
 
-def test_a_briefly_busy_windows_index_can_be_replaced_without_losing_checkpoints(tmp_path, monkeypatch):
-    from freehand.runtime import osutil
-
-    _, snaps, _ = turns(tmp_path, {"a.txt": "a0\n"})
-    first = snaps.checkpoint("first")
-    assert first
-    original = snaps.index.read_bytes()
-    replace = os.replace
-    attempts = []
-
-    def busy_once(source, target):
-        if target == snaps.index:
-            attempts.append(source)
-            assert snaps.index.read_bytes() == original
-            if len(attempts) == 1:
-                raise PermissionError("index is busy")
-        return replace(source, target)
-
-    monkeypatch.setattr(osutil, "WINDOWS", True)
-    monkeypatch.setattr(os, "replace", busy_once)
-    second = snaps.checkpoint("second")
-    assert second and [entry["commit"] for entry in snaps.entries()] == [first, second]
-    assert len(attempts) == 2 and not list(snaps.index.parent.glob(".snapshots.json.*.tmp"))
-
-
 def test_the_index_is_changed_while_the_snapshot_lock_is_held(tmp_path, monkeypatch):
     work, snaps, turn = turns(tmp_path, {"a.txt": "a0\n"})
     held = []

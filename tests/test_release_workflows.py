@@ -26,7 +26,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_and_install():
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
-    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in tests
+    assert "os: [ubuntu-latest, macos-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
@@ -36,7 +36,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_and_install():
     assert "--suite=browser --require-browser" in browser
     entries = re.findall(r"- \{os: ([\w-]+), shard: (\d+), total: (\d+)\}", browser)
     expected = [(os, str(index), str(count))
-                for os, count in [('ubuntu-latest', 3), ('macos-latest', 4), ('windows-latest', 1)]
+                for os, count in [('ubuntu-latest', 3), ('macos-latest', 4)]
                 for index in range(1, count + 1)]
     assert sorted(entries) == sorted(expected)
     assert "--shard=${{ matrix.shard }}/${{ matrix.total }}" in browser
@@ -77,22 +77,3 @@ def test_one_required_result_checks_skips_and_failures_without_skipping_the_work
         source_job = job(source, name)
         assert "--durations=20" in source_job and "--junitxml=" in source_job
         assert "if: always()" in source_job and "actions/upload-artifact@" in source_job
-
-
-def test_windows_install_and_browser_are_part_of_the_required_jobs():
-    workflow = (WORKFLOWS / 'ci.yml').read_text()
-    install = job(workflow, 'install-script')
-    assert 'windows-latest' in install and 'install.ps1' in install
-    assert 'FREEHAND_INSTALL_SPEC' not in install.split('shell: powershell')[1] and 'UV_TOOL_DIR' in install
-    browser = job(workflow, 'browser')
-    assert 'windows-latest' in browser
-    assert 'test_drive_paths' in browser and 'test_terminal_does_not_send' in browser
-    assert 'test_image_actions_copy' in browser and '--require-browser' in browser
-
-
-def test_every_install_guide_names_the_first_release_with_windows_support():
-    for suffix in ("", ".zh-CN"):
-        readme = (ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
-        assert "docs/windows.md" in readme and "install.ps1" in readme, suffix
-        assert "0.2.0" in readme and "0.1.6" not in readme and "Git for Windows" in readme, suffix
-        assert "uv tool install --python 3.12 freehand-ai" in readme, suffix

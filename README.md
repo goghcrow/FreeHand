@@ -48,14 +48,12 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 
 ## News
 
-- **[2026.12]** 🪟 **Native Windows support is now in preview.** Run the CLI, web interface and x64 desktop app
-  without WSL. [Get started](docs/windows.md).
 - **[2026.12]** ⭐ Thank you to everyone who starred Freehand! See them all on the [stargazers page](https://microsoft.github.io/FreeHand/stargazers/).
 - **[2026.12]** 📄 Released the [Freehand paper](https://arxiv.org/abs/2612.02442) and open-sourced `freehand-ai` on [PyPI](https://pypi.org/project/freehand-ai/).
 
 ## Install
 
-Supported platforms: **macOS, Linux and Windows (Preview)** (also Linux under WSL2).
+Supported platforms: **macOS and Linux** (including Linux under WSL2).
 
 On macOS or Linux:
 
@@ -63,23 +61,15 @@ On macOS or Linux:
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-On macOS or Linux, you can also install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
+You can also install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
 
 ```bash
 pip install freehand-ai
 # or: uv tool install freehand-ai
 ```
 
-**Native Windows (Preview):** Requires Freehand 0.2.0 or later.
-
-- **CLI and web:** Install [Git for Windows](https://git-scm.com/download/win) and [uv](https://docs.astral.sh/uv/).
-  In PowerShell, run `uv tool install --python 3.12 freehand-ai`, then `freehand doctor` to check Git Bash.
-  To install from a checkout instead, run `.\install.ps1` in its root.
-
-See the [Windows guide](docs/windows.md) for updates and limitations.
-
-On macOS and Linux, the script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own
-Python 3.12. With uv, use `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
+The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own Python 3.12.
+With uv, use `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
 `freehand update` upgrades a uv installation there. To work on Freehand itself, see [Development](#development).
 
 ## Quick start

@@ -48,14 +48,12 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 
 ## 动态
 
-- **[2026.12]** 🪟 **Freehand 原生 Windows 支持现已开放预览。** 无需 WSL，即可使用命令行、网页版和 x64 桌面版。
-  [查看安装指南](docs/windows.md)。
 - **[2026.12]** ⭐ 感谢每一位为 Freehand 点亮 star 的朋友！可在 [Stargazers 页面](https://microsoft.github.io/FreeHand/stargazers/)查看所有人。
 - **[2026.12]** 📄 发布 [Freehand 论文](https://arxiv.org/abs/2612.02442)，并在 [PyPI](https://pypi.org/project/freehand-ai/) 开源 `freehand-ai`。
 
 ## 安装
 
-支持平台：**macOS、Linux 和 Windows（预览版）**（也可在 WSL2 的 Linux 环境中运行）。
+支持平台：**macOS 和 Linux**（包括 WSL2 的 Linux 环境）。
 
 在 macOS 或 Linux 上安装：
 
@@ -63,22 +61,14 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-macOS 和 Linux 用户也可以直接从 [PyPI](https://pypi.org/project/freehand-ai/) 安装（需 Python 3.10+）：
+也可以直接从 [PyPI](https://pypi.org/project/freehand-ai/) 安装（需 Python 3.10+）：
 
 ```bash
 pip install freehand-ai
 # 或：uv tool install freehand-ai
 ```
 
-**原生 Windows（预览版）：** 需要 Freehand 0.2.0 或更高版本。
-
-- **命令行和网页版：** 安装 [Git for Windows](https://git-scm.com/download/win) 和 [uv](https://docs.astral.sh/uv/)，
-  在 PowerShell 中运行 `uv tool install --python 3.12 freehand-ai`，再用 `freehand doctor` 检查 Git Bash。
-  如需从源码安装，请在仓库根目录运行 `.\install.ps1`。
-
-更新方式与使用限制见 [Windows 指南](docs/windows.md)。
-
-在 macOS 和 Linux 上，脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
+脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
 `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`。
 通过 uv tool 安装的版本可用 `freehand update` 升级。
 如果要参与开发，见[开发](#开发)。

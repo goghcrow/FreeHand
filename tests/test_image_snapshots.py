@@ -4,8 +4,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
-from pathlib import Path
 
 import pytest
 
@@ -223,27 +221,3 @@ def test_drive_paths_are_not_urls_and_file_urls_keep_the_drive(monkeypatch, tmp_
         imagefiles._local_path('file:////remote/share/a.png')
     with pytest.raises(ValueError):
         imagefiles._local_path(r'\\remote\share\demo.png')
-
-
-def test_storage_refuses_directory_reparse_points_and_retries_replace(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from freehand.runtime import imagefiles, osutil
-    folder = tmp_path / imagefiles.DIRECTORY
-    folder.mkdir()
-    with monkeypatch.context() as m:
-        real = Path.lstat
-        m.setattr(osutil, 'WINDOWS', True)
-        m.setattr(Path, 'lstat', lambda p: SimpleNamespace(st_reparse_tag=0xa0000003) if p == folder else real(p))
-        with pytest.raises(ValueError, match='storage directory'):
-            imagefiles._store(tmp_path, PNG)
-    calls = []
-    replace = os.replace
-    def temporarily_locked(src, dst):
-        calls.append(dst)
-        if len(calls) == 1:
-            raise PermissionError('busy')
-        replace(src, dst)
-    monkeypatch.setattr(osutil, 'WINDOWS', True)
-    monkeypatch.setattr(os, 'replace', temporarily_locked)
-    assert imagefiles._store(tmp_path, PNG).startswith(imagefiles.PREFIX)
-    assert len(calls) == 2 and calls[0].read_bytes() == PNG

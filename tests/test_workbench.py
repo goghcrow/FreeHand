@@ -459,27 +459,6 @@ def test_compaction_settings_defaults_validation_and_current_session(client):
     assert controller.agent.meta["model_calls"] == 0
 
 
-def test_windows_mcp_paths_and_quoted_assignments(monkeypatch):
-    monkeypatch.setattr(workbench.osutil, 'WINDOWS', True)
-    args, env = workbench.parse_mcp(r'C:\Demo\tool.exe "C:\Demo Project\测试.js" ""',
-                                    r'ROOT="C:\Demo Project" OUT=C:\temp\out')
-    assert args == [r'C:\Demo\tool.exe', r'C:\Demo Project\测试.js', '']
-    assert env == {'ROOT': r'C:\Demo Project', 'OUT': r'C:\temp\out'}
-    with pytest.raises(workbench.WorkbenchError, match='quotes'):
-        workbench.parse_mcp('tool', 'OUT="missing')
-
-
-def test_missing_git_bash_leaves_conversation_idle(client, monkeypatch):
-    from freehand.control import ControlError
-    controller = client.hub.controller(create(client))
-    with monkeypatch.context() as m:
-        m.setattr(workbench.osutil, 'WINDOWS', True)
-        m.setattr(workbench.osutil, 'find_bash', lambda: None)
-        with pytest.raises(ControlError, match='Git for Windows'):
-            controller.send('hello')
-    assert not controller.busy and not controller.asked() and not controller.agent.meta['model_calls']
-
-
 def test_windows_folder_and_editor_share_the_system_launcher(client, monkeypatch):
     sid = create(client)
     cwd = client.hub.cwd

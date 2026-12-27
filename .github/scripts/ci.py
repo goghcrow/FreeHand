@@ -75,14 +75,6 @@ def changed_files(base):
 
 
 def prepare_chrome(binary, platform, temporary):
-    if platform == 'Windows':
-        # Chrome for Testing intermittently cancels the first loopback navigation on Windows runners.
-        for root in ('ProgramFiles', 'ProgramFiles(x86)'):
-            if directory := os.environ.get(root):
-                chrome = Path(directory) / 'Google/Chrome/Application/chrome.exe'
-                if chrome.is_file():
-                    return chrome.resolve(strict=True)
-        raise FileNotFoundError('System Google Chrome not found in Windows Program Files')
     binary = Path(binary).resolve(strict=True)
     if platform != 'macOS':
         return binary

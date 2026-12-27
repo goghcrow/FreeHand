@@ -119,17 +119,8 @@ def test_a_lock_held_by_another_process_is_seen_and_waited_for(tmp_path):
 
 def test_files_read_as_bytes_keep_unix_line_endings(tmp_path):
     from freehand import session
-    from freehand.snapshots import Snapshots
     d = session.create(tmp_path, interactive=True)
     assert b"\r" not in (d / "prompt.md").read_bytes()
-    work = tmp_path / "repo"
-    work.mkdir()
-    subprocess.run(["git", "init", "-q", str(work)], check=True)
-    (work / "a.txt").write_text("a\n")
-    (tmp_path / "s1").mkdir()
-    store = Snapshots(tmp_path / "s1", work)
-    assert store.checkpoint("first")
-    assert b"\r" not in (store.git_dir / "objects" / "info" / "alternates").read_bytes()
 
 
 def test_a_state_file_is_read_while_another_thread_keeps_replacing_it(tmp_path):

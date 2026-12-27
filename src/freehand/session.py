@@ -27,15 +27,6 @@ DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
-# Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
-# terminal interface and headless runs keep prompt.md as the paper gives it.
-DISPLAY_NOTE = ("\n## Displaying images\n\n"
-                "In the web and desktop interfaces, show a local image in your reply with "
-                "`![description](path/to/image.png)`.\n"
-                "Paths can be absolute or relative to the working directory. Images must be in the working directory, "
-                "session directory,\n"
-                "or system temporary directory. Adding an image to your transcript lets you inspect it; it does not "
-                "display it in your\nreply.\n")
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
@@ -772,7 +763,6 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
-    prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
@@ -1110,13 +1100,23 @@ def auto_title(d: Path) -> str | None:
     The model of the session never sees this call, and its tokens are not in the session's cost."""
     import tempfile
 
-    from freehand import export
     from freehand.runtime.agent import Agent
     if json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None
-    entries = list(export.timeline(d))
-    asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
-    said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
+    asked = said = ""
+    jp = d / "journal.jsonl"
+    if jp.exists():
+        for line in osutil.read_text(jp).splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not asked and ev.get("kind") == "user" and not ev.get("queued"):
+                asked = str(ev.get("text") or "").strip()
+            elif not said and ev.get("kind") == "assistant" and ev.get("text"):
+                said = str(ev.get("text") or "").strip()
+            if asked and said:
+                break
     if not asked:
         return None
     cfg = json.loads(osutil.read_text((d / "config.json")))
@@ -1149,81 +1149,6 @@ def clean_title(reply: str) -> str:
         line = line.strip().lstrip("#").strip().strip("*_`\"'“”‘’「」『』").strip()
         line = re.sub(r"^(title|标题)\s*[:：]\s*", "", line, flags=re.I)
     return line.rstrip(".。!！").strip()[:80]
-
-
-def export_markdown(d: Path, max_output_lines: int = 60) -> str:
-    """The conversation after rewinds as Markdown: every message, command, output, patch and context edit,
-    including what the model later removed from its own context."""
-    s = info(d)
-    meta = s.get("meta") or {}
-    cfg: dict[str, Any] = {}
-    try:
-        cfg = json.loads(osutil.read_text((d / "config.json")))
-    except (FileNotFoundError, ValueError):
-        pass
-    out = [f"# {s.get('title') or d.name}", "",
-           f"Freehand session `{d.name}` · {s.get('cwd')} · {cfg.get('provider', 'openai-responses')} "
-           f"{cfg.get('model')} · started {s.get('created')}", ""]
-    fence = "````"
-    open_console = False
-    from freehand import export
-    known = export._known_calls(d)
-    for ev in export.after_rewinds(export.journal(d)):
-        kind = ev.get("kind")
-        if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
-            out += [fence, ""]
-            open_console = False
-        if kind == "user" and not ev.get("context_only"):
-            text = export.user_text(str(ev.get("text", "")))
-            out += ["## You" + (" (queued while the model worked)" if ev.get("queued") else ""), "", text, ""]
-        elif kind == "user":
-            out += ["## You (shared)", "", f"{fence}text", str(ev.get("text", "")), fence, ""]
-        elif kind == "assistant" and ev.get("text"):
-            out += ["## Model", "", str(ev["text"]), ""]
-        elif kind == "tool_call":
-            args = export._args(str(ev.get("args") or ""), known)
-            if ev.get("tool") == "bash":
-                out += [f"{fence}console", f"$ {args.get('command', '')}"]
-                open_console = True
-            elif ev.get("tool") == "apply_patch":
-                out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
-            elif ev.get("tool") == "finish":
-                out += [f"**Finished:** {args.get('summary', '')}", ""]
-            else:
-                out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
-        elif kind == "tool_result" and ev.get("tool") == "bash":
-            if not open_console:
-                out += [f"{fence}console"]
-            text = ""
-            try:
-                text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
-            except (OSError, ValueError):
-                pass
-            body = text.rstrip("\n").splitlines()
-            if len(body) > max_output_lines:
-                body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
-            status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
-            out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
-            open_console = False
-        elif kind == "transcript_edit" and ev.get("viewed"):
-            from freehand.ui import viewed_note
-            out += [f"> ◉ The model viewed {viewed_note(ev['viewed'])}", ""]
-        elif kind == "transcript_edit":
-            who = "You edited" if ev.get("when") == "between turns" else "The model edited"
-            from freehand.ui import edit_note
-            note = edit_note({**ev, "before": ev.get("items_before"), "after": ev.get("items_after")})
-            out += [f"> ↺ {who} the context: {note}", ""]
-        elif kind == "interrupt":
-            out += ["> ⏹ interrupted", ""]
-    if open_console:
-        out += [fence, ""]
-    m = meta
-    if m:
-        cached = 100 * m.get("cached_tokens", 0) / m["input_tokens"] if m.get("input_tokens") else 0
-        out += ["---", "", f"{m.get('model_calls', 0)} model calls · {m.get('tool_calls', 0)} tool calls · input "
-                f"{m.get('input_tokens', 0):,} tokens ({cached:.0f}% cached) · output {m.get('output_tokens', 0):,} · "
-                + (f"${m.get('cost_usd', 0):.2f} at API prices" if m.get("cost_known", True) else "cost unknown"), ""]
-    return "\n".join(out)
 
 
 def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:

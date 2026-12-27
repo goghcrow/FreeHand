@@ -119,7 +119,8 @@ def test_fail_closed_without_retry_or_tool_execution(tmp_path, monkeypatch, case
 
 
 def test_compaction_keeps_cutoff_without_starting_another_clock(tmp_path, monkeypatch):
-    from test_compaction import history
+    def user(text):
+        return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
 
     server = FakeResponses([[say("checkpoint")], [say("done")]])
     try:
@@ -127,8 +128,8 @@ def test_compaction_keeps_cutoff_without_starting_another_clock(tmp_path, monkey
                                                                      "keep_recent_tokens": 200})
         agent = mod.Agent(h)
         agent.start()
-        agent.items = history()
-        agent.items.insert(1, DEADLINE)
+        agent.items = [user("old user request\n" + "x" * 12000), DEADLINE,
+                       say("old progress\n" + "y" * 6000), user("recent request\n" + "z" * 1200)]
         agent.save_transcript()
         assert agent.run_turn() == ("done", "done")
         summary, task = server.requests
@@ -145,22 +146,6 @@ def test_unsupported_route_never_starts_a_request(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "_send_request", lambda *args: pytest.fail("unsupported request"))
     status, text = agent.submit("start")
     assert status == "error" and "Persistent" in text
-
-
-def test_terminal_effort_selection(tmp_path, monkeypatch):
-    from repl_driver import Driver, wait_until
-
-    monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
-    session.set_trust(tmp_path, True)
-    h = session.create(tmp_path, interactive=True, overrides={"model": MODEL, "auth": "api_key"})
-    terminal = Driver(h, tmp_path)
-    try:
-        terminal.send("/effort persistent\r")
-        wait_until(lambda: "Reasoning effort: persistent" in terminal.out)
-        assert terminal.app.agent.cfg["reasoning_effort"] == "persistent"
-        assert terminal.app.agent.meta["model_calls"] == 0
-    finally:
-        terminal.quit()
 
 
 def test_explicit_persistent_is_not_downgraded_when_auth_changes(tmp_path, monkeypatch):

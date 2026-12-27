@@ -22,24 +22,16 @@ def test_publishers_require_the_shared_checks_on_the_release_ref():
     assert "ref:" not in source
 
 
-def test_shared_checks_cover_supported_platforms_browser_runtime_and_install():
+def test_shared_checks_cover_supported_platforms_runtime_and_install():
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
     assert "os: [ubuntu-latest, macos-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
-    assert "pytest -q --suite=core" in tests
+    assert "pytest -q" in tests
     quality = job(source, "quality")
-    for command in ("pyflakes src tests .github/scripts", "node --check", "uv build", "actionlint"):
+    for command in ("pyflakes src tests .github/scripts", "uv build", "actionlint"):
         assert command in quality
-    browser = job(source, "browser")
-    assert "--suite=browser --require-browser" in browser
-    entries = re.findall(r"- \{os: ([\w-]+), shard: (\d+), total: (\d+)\}", browser)
-    expected = [(os, str(index), str(count))
-                for os, count in [('ubuntu-latest', 3), ('macos-latest', 4)]
-                for index in range(1, count + 1)]
-    assert sorted(entries) == sorted(expected)
-    assert "--shard=${{ matrix.shard }}/${{ matrix.total }}" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
     assert 'sh install.sh' in job(source, "install-script")
     assert "continue-on-error" not in source
@@ -73,7 +65,6 @@ def test_one_required_result_checks_skips_and_failures_without_skipping_the_work
         source_job = job(source, name)
         assert "needs: [scope, quality]" in source_job
         assert "if: needs.scope.outputs.full == 'true'" in source_job
-    for name in ("core", "browser"):
-        source_job = job(source, name)
-        assert "--durations=20" in source_job and "--junitxml=" in source_job
-        assert "if: always()" in source_job and "actions/upload-artifact@" in source_job
+    core = job(source, "core")
+    assert "--durations=20" in core and "--junitxml=" in core
+    assert "if: always()" in core and "actions/upload-artifact@" in core

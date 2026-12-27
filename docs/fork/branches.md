@@ -58,8 +58,8 @@ git diff kernel..main -- src/freehand/runtime/
 ## 当前演进清单与待定研究项
 
 - [x] `lean` 第一轮裁剪：多语言 README、Electron `desktop/`、Copilot 桥接、Windows 保壳去肉 + 删外围
-- [x] `docs/fork/` 文档落盘（`branches.md`、`module-map.md`）
-- [ ] `kernel` 构建完成：无头 `-p` + `--json` + 极简行式 REPL，保留 `runtime/`、`mcp.py`、`hooks.py`、`connections.py`
+- [x] `docs/fork/` 文档落盘（`branches.md`、`module-map.md`、`kernel.md`）
+- [x] `kernel` 构建完成：无头 `-p` + `--json` + 极简行式 REPL，保留 `runtime/`、`mcp.py`、`hooks.py`、`connections.py`
 - [ ] **下一波研究项**：
   1. 深度拆解 `src/freehand/runtime/`，评估是否进一步裁剪 `compaction.py`、`progress.py`、`auth.py`（ChatGPT OAuth / Vertex ADC）或多余的云厂商预设；
   2. 评估 `connections.py`（多连接档案）是否保留，还是退回极简单一 `config.json`；

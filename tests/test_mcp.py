@@ -180,7 +180,7 @@ def test_a_session_is_told_the_servers_names_and_how_bash_reaches_them(tmp_path)
 
 def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
     from fakes import FakeResponses, call, say
-    from freehand import control
+    from freehand import repl
     work = tmp_path / "work"
     work.mkdir()
     command = session.own_command() + """ mcp call files echo '{"text": "from the model"}'"""
@@ -188,10 +188,10 @@ def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(work, True)
-        d = session.create(work, interactive=True)
-        ctl = control.Controller(d, work)
-        assert ctl.send("use the echo tool") == "started"
-        ctl.worker.join(60)
+        d = session.create(work, interactive=False)
+        (d / "task.md").write_text(session.context_block(work, project=True) + "use the echo tool\n", encoding="utf-8")
+        rc, summary = repl.run_headless(d)
+        assert rc == 0 and summary == "Called it."
     finally:
         srv.close()
     first = srv.requests[0]["input"][0]["content"][0]["text"]

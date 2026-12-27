@@ -1,14 +1,11 @@
-"""Release plumbing: one version everywhere, and `freehand update` picks the tool that installed Freehand."""
+"""Release plumbing: one version everywhere, and install.sh behaviour."""
 from __future__ import annotations
 
 import os
-import sys
+import subprocess
 from pathlib import Path
 
-import pytest
-
 import freehand
-from freehand import cli
 from freehand.runtime import agent
 
 
@@ -16,23 +13,7 @@ def test_runtime_version_matches_the_package():
     assert agent.VERSION == freehand.__version__
 
 
-def test_update_uses_the_installer(tmp_path):
-    pkg = tmp_path / "lib" / "python3.12" / "site-packages" / "freehand" / "__init__.py"
-    pkg.parent.mkdir(parents=True)
-    pip = [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall"]
-    assert cli.update_command(tmp_path, pkg) == pip + ["git+https://github.com/microsoft/FreeHand"]
-    (tmp_path / "pipx_metadata.json").write_text("{}")
-    assert cli.update_command(tmp_path, pkg) == ["pipx", "upgrade", "freehand-ai"]
-    (tmp_path / "uv-receipt.toml").write_text("")
-    assert cli.update_command(tmp_path, pkg) == ["uv", "tool", "upgrade", "freehand-ai"]
-    assert cli.update_command(tmp_path, Path(freehand.__file__)) is None     # this source checkout
-
-
-@pytest.mark.skipif(os.name == "nt", reason="install.sh is for macOS and Linux; Windows has install.ps1")
 def test_install_sh_says_how_to_reach_freehand_when_its_directory_is_not_on_path(tmp_path):
-    # uv's installer puts its directory on PATH for new shells only; "next: freehand login" in this one would fail.
-    import os
-    import subprocess
     fake = tmp_path / "fake-bin"
     tools = tmp_path / "tools-bin"
     fake.mkdir()
@@ -49,11 +30,7 @@ def test_install_sh_says_how_to_reach_freehand_when_its_directory_is_not_on_path
     assert "not on" not in run(f"{fake}:{tools}:/usr/bin:/bin")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="install.sh is for macOS and Linux; Windows has install.ps1")
 def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path):
-    # Freehand is not on PyPI yet, so the one-line install must not ask uv for a package it cannot find there.
-    import os
-    import subprocess
     fake = tmp_path / "fake-bin"
     fake.mkdir()
     log = tmp_path / "uv-args"

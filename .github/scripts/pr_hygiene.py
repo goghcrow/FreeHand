@@ -8,10 +8,10 @@ import urllib.request
 from pathlib import PurePosixPath
 
 MARKER = "<!-- freehand-pr-hygiene -->"
-VISUAL_FILES = {"src/freehand/tui.py", "src/freehand/ui.py", "src/freehand/export.py"}
-VISUAL_PREFIXES = ("src/freehand/web/",)
+VISUAL_FILES = {"src/freehand/repl.py"}
+VISUAL_PREFIXES = ()
 VISUAL_DOC_SUFFIXES = {".md", ".txt", ".json"}
-CORE_FILES = {"src/freehand/prompt.md", "src/freehand/integrations/harbor.py"}
+CORE_FILES = {"src/freehand/prompt.md"}
 VISUAL_EVIDENCE_RE = re.compile(
     r"!\[|<img\b|user-attachments/assets/|\.(?:png|jpe?g|gif|webp|mp4|mov|webm)\b|```",
     re.IGNORECASE,

@@ -12,7 +12,15 @@ import time
 import pytest
 
 from freehand import cli, mcp, session
-from repl_driver import wait_until
+
+
+def wait_until(cond, timeout=20.0, what="condition"):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {what}")
 
 CRASHABLE_SERVER = r'''
 import json, os, sys, time

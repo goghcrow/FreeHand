@@ -8,26 +8,17 @@ hygiene = SimpleNamespace(**runpy.run_path(str(ROOT / ".github/scripts/pr_hygien
 
 
 def test_visual_change_without_proof_triggers_reminder():
-    notes = hygiene.evaluate_pr(["src/freehand/web/app.js"], "Updated button spacing.", "fix/spacing")
+    notes = hygiene.evaluate_pr(["src/freehand/repl.py"], "Updated REPL formatting.", "fix/repl")
     assert len(notes) == 1
     assert "Visual proof" in notes[0]
 
 
-def test_visual_change_with_screenshot_or_code_snippet_passes():
+def test_visual_change_with_code_snippet_passes():
     assert hygiene.evaluate_pr(
-        ["src/freehand/tui.py"],
-        "![after](https://github.com/user-attachments/assets/abc)",
-        "fix/tui",
-    ) == []
-    assert hygiene.evaluate_pr(
-        ["src/freehand/ui.py"],
+        ["src/freehand/repl.py"],
         "Terminal output:\n```\n$ freehand --version\n```",
-        "fix/ui",
+        "fix/repl",
     ) == []
-
-
-def test_web_docs_and_json_do_not_require_visual_proof():
-    assert hygiene.evaluate_pr(["src/freehand/web/README.md", "src/freehand/web/data.json"], "Updated docs.", "docs/web") == []
 
 
 def test_changelog_edit_reminded_except_on_release_branches():

@@ -36,7 +36,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, mcp_oauth
+from freehand import __version__
 from freehand.runtime import auth, osutil, pylaunch
 
 PROTOCOL = "2025-06-18"
@@ -174,41 +174,14 @@ class Http:
         self.name, self.spec = name, spec
         value = str if spec.get("_literal") else expand
         self.headers = {str(k): value(v) for k, v in (spec.get("headers") or {}).items()}
-        # A header of the person's own wins; otherwise the token from `freehand mcp login` is used and renewed.
-        self.oauth = bool(name) and not any(k.lower() == "authorization" for k in self.headers)
-        self.sent: str | None = None                 # the OAuth token the last message went with
         self.session: str | None = None
         self.version: str | None = None
         self.inbox: deque[dict[str, Any]] = deque()
         self.timeout = TIMEOUT_S
 
     def send(self, message: dict[str, Any]) -> None:
-        try:
-            return self._post(message)
-        except McpError as exc:
-            if exc.status != 401 or not self.oauth:
-                raise
-            # No sign-in yet, or the token is refused: use another call's new token, renew it, or sign in (the
-            # browser opens, and the link is printed for a terminal without one). Then the message goes once more.
-            ask = bool(exc.challenge) and os.environ.get("FREEHAND_MCP_AUTOLOGIN") != "0"
-            try:
-                token = mcp_oauth.renew(str(self.name), self.url, self.spec, self.sent, exc.challenge,
-                                        lambda text: print(text, file=sys.stderr, flush=True), signin=ask)
-            except mcp_oauth.OAuthError as oauth_exc:
-                raise McpError(f"{exc}\nSigning in failed: {oauth_exc}", 401) from None
-            if token:
-                return self._post(message)
-            raise McpError(f"{exc}\nThe server asks for a sign-in; run `freehand mcp login {self.name}`.",
-                           401) from None
-
-    def _post(self, message: dict[str, Any]) -> None:
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "User-Agent": f"freehand/{__version__}", **self.headers}
-        self.sent = None
-        if self.oauth:
-            self.sent = mcp_oauth.access_token(str(self.name), self.url, self.spec)
-            if self.sent:
-                headers["Authorization"] = f"Bearer {self.sent}"
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         if self.version:
@@ -245,7 +218,7 @@ class Http:
                                "endpoint with the service provider before changing the server's url") from None
             detail = exc.read().decode("utf-8", "replace")[:500].strip()
             raise McpError(f"the server answered HTTP {exc.code}" + (f": {detail}" if detail else ""),
-                           exc.code, mcp_oauth.bearer_challenge(exc.headers)) from None
+                           exc.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise McpError(f"could not reach {self.url} ({getattr(exc, 'reason', exc)})") from None
 
@@ -538,9 +511,6 @@ class PersistentClient:
 
 def open_client(name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> Any:
     """Use PersistentClient when *spec* opts into persistent stdio mode on a POSIX host, else a fresh Client."""
-    if "_acp_socket" in spec:
-        from freehand.acp_mcp import Remote
-        return Remote(name, spec, timeout)
     if spec.get("persistent") and not spec.get("url") and hasattr(socket, "AF_UNIX"):
         return PersistentClient(name, spec, timeout=timeout)
     return Client(name, spec, timeout=timeout)

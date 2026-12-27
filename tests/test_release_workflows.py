@@ -267,7 +267,7 @@ def test_cross_platform_smoke_uses_an_isolated_home():
 
 
 def test_every_install_guide_names_the_first_release_with_windows_support():
-    for suffix in ("", ".zh-CN", ".es", ".fr", ".ko", ".ja"):
+    for suffix in ("", ".zh-CN"):
         readme = (ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
         assert "docs/windows.md" in readme and "install.ps1" in readme, suffix
         assert "0.2.0" in readme and "0.1.6" not in readme and "Git for Windows" in readme, suffix

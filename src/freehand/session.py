@@ -93,21 +93,12 @@ SERVICES: dict[str, dict[str, Any]] = {
                      "api_key_env": "ANTHROPIC_FOUNDRY_API_KEY",
                      "api_base": "https://{resource}.services.ai.azure.com/anthropic", "model": "claude-opus-5-5",
                      "deployment": True},
-    # Vertex AI signs requests with the person's Google Cloud sign-in instead of a key (auth "google"), in their
-    # project; the global location, which Google recommends for its newest models, so the project is all that is asked
-    "vertex": {"label": "Google Vertex AI", "provider": providers.CHAT, "auth": "google",
-               "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
-               "model": "google/gemini-4-neon"},
-    "vertex-claude": {"label": "Vertex AI Claude", "provider": providers.ANTHROPIC, "auth": "google",
-                      "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global",
-                      "model": "claude-opus-5-5"},
 }
 # What a preset's address leaves open ("{region}"), filled in at sign-in: the pattern a value must match, so that no
 # value can move the address to another host, and how one is described.
 PLACES = {"region": (re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}"), "a region name like us-east-1"),
-          "resource": (re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"), "a resource name like my-resource"),
-          "project": (re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]"), "a Google Cloud project ID like my-project")}
-# Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
+          "resource": (re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"), "a resource name like my-resource")}
+# Built-in fallback context windows; models.json is preferred when present.
 CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
                    "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
                    "gpt-5.6-sol": 272000, "gpt-5.6-terra": 272000, "gpt-5.6-luna": 272000,
@@ -308,7 +299,7 @@ def _provider_identity(config: dict[str, Any]) -> tuple[Any, ...]:
     prov = providers.get(name)
     base = str(config.get("api_base") or prov.api_base).rstrip("/")
     mode = config.get("auth") or "auto"
-    if mode == "auto" and (name != providers.RESPONSES or base != prov.api_base.rstrip("/")):
+    if mode == "auto":
         mode = "api_key"
     return (name, base, providers.key_env(config, prov) or "", mode, config.get("gateway"))
 
@@ -332,8 +323,7 @@ def service_places(service: str) -> dict[str, str]:
     preset = SERVICES.get(service) or {}
     places = {}
     for place in re.findall(r"\{(\w+)\}", str(preset.get("api_base") or "")):
-        names = {"region": ("AWS_REGION", "AWS_DEFAULT_REGION"),
-                 "project": ("GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT")}.get(place, ())
+        names = {"region": ("AWS_REGION", "AWS_DEFAULT_REGION")}.get(place, ())
         value = next((os.environ[name].strip() for name in names
                       if PLACES[place][0].fullmatch(os.environ.get(name, "").strip())), "")
         places[place] = value or str(preset.get(place) or "")
@@ -392,14 +382,10 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     prov = providers.get(name)
     mode = str(cfg.get("auth") or "auto")
     env = str(providers.key_env(cfg, prov) or "")
-    if mode == "google":
-        return auth.google_problem()
     if mode == "none" or name == providers.CHAT:
         return None
     if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
         return None
-    if name == providers.RESPONSES and mode in ("auto", "chatgpt") and auth.Store().has_login():
-        return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
     # A custom setting is user input, not necessarily a variable name. Show only the documented defaults.
@@ -407,11 +393,8 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         hint = "ANTHROPIC_API_KEY" if env == "ANTHROPIC_API_KEY" else "the configured key variable"
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {hint}.\n"
                 "(Claude subscriptions cannot be used; Claude models need an API key.)")
-    if mode == "chatgpt":
-        return "Not signed in with ChatGPT. Run `freehand login`."
     hint = "OPENAI_API_KEY" if env == "OPENAI_API_KEY" else "the configured key variable"
-    return ("Not signed in. One of these sets Freehand up:\n"
-            "  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n"
+    return ("No OpenAI API key. One of these sets Freehand up:\n"
             f"  freehand login openai      save an OpenAI API key (or set {hint})\n"
             "  freehand login anthropic   save an Anthropic API key and use Claude models")
 

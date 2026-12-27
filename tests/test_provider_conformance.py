@@ -150,7 +150,7 @@ def test_anthropic_sendable_drops_unsigned_thinking_and_fixes_system_placement()
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
 @pytest.mark.parametrize("model", ["gpt-5.6-sol", "gpt-6-astra", "gw-gpt-6-astra"])
 def test_responses_preserves_the_selected_effort(effort, model):
-    body = providers.Responses().body(_dummy_agent(model, effort=effort), False)
+    body = providers.Responses().body(_dummy_agent(model, effort=effort))
     assert body["reasoning"]["effort"] == effort
 
 

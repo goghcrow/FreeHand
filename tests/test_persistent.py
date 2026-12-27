@@ -8,7 +8,7 @@ import pytest
 from fake_ws import FakeResponsesWS
 from fakes import FakeResponses, call, expected_prompt, load_runtime, make_session, say, transcript
 from freehand import cli, session
-from freehand.runtime import auth, providers
+from freehand.runtime import providers
 
 MODEL = "gpt-6.3-astra"
 DEADLINE = {"type": "reasoning_deadline", "id": "rd_1", "deadline": "2026-12-08T14:00:00Z", "reason": "activated"}
@@ -21,17 +21,14 @@ def test_picker_and_cli_limit_persistent_to_native_connections(tmp_path, monkeyp
     cfg = session.new_config(tmp_path, interactive=True, overrides={"model": MODEL})
     assert session.model_efforts(cfg)[-1] == "persistent"
     assert session.model_efforts(cfg, "gpt-6.2-astra") == session.model_efforts(cfg)[:-1]
-    for other in ({"auth": "chatgpt"}, {"provider": providers.CHAT}, {"api_base": "https://gateway.example/v1"},
+    for other in ({"auth": "none"}, {"provider": providers.CHAT}, {"api_base": "https://gateway.example/v1"},
                   {"gateway": {"api_base": providers.Responses.api_base}}):
         assert "persistent" not in session.model_efforts({**cfg, **other})
     monkeypatch.setattr(cli, "run_print", lambda task, cwd, overrides, *a, **kw:
                         int(overrides["reasoning_effort"] != "persistent"))
     args = ["--model", MODEL, "--effort", "persistent", "-p", "verify"]
     assert cli.main(args) == 0
-    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
-    assert "persistent" not in session.model_efforts(cfg)
-    assert "persistent" in session.model_efforts({**cfg, "auth": "api_key"})
-    assert cli.main(args) == 2
+    assert cli.main(["--api-base", "https://gateway.example/v1", *args]) == 2
 
 
 def native(tmp_path, monkeypatch, url, **settings):
@@ -130,15 +127,15 @@ def test_unsupported_route_never_starts_a_request(tmp_path, monkeypatch):
 def test_explicit_persistent_is_not_downgraded_when_auth_changes(tmp_path, monkeypatch):
     session.save_setting("model", MODEL)
     session.save_setting("reasoning_effort", "persistent")
-    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    session.save_setting("auth", "none")
     cfg = session.new_config(tmp_path, interactive=True)
     assert cfg["reasoning_effort"] == "persistent" and "persistent" not in session.model_efforts(cfg)
     assert session.model_changes(cfg, "gpt-6.2-astra")["reasoning_effort"] == "high"
     h, mod = native(tmp_path, monkeypatch, "http://127.0.0.1:1")
     agent = mod.Agent(h)
     agent.start()
-    agent.credentials = lambda force_refresh=False: (None, "chatgpt")
-    agent._send_request = lambda *a: pytest.fail("must not switch billing source")
+    agent.credentials = lambda force_refresh=False: (None, "none")
+    agent._send_request = lambda *a: pytest.fail("must not send without API key")
     status, text = agent.submit("continue")
     assert status == "error" and "Persistent" in text
 

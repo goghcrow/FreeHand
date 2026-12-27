@@ -72,17 +72,13 @@ RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
-# Error codes retrying cannot fix (Sign in with ChatGPT, API quota/auth, and rejected requests).
+# Error codes retrying cannot fix (API quota/auth and rejected requests).
 NON_RETRYABLE_CODES = {
-    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
-    "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
-    "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
-    "chatpass_v2_invalid_authorization_context", "insufficient_quota",
-    "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
-    "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation", "invalid_prompt", "reasoning_deadline_exceeded",
+    "insufficient_quota", "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached",
+    "invalid_api_key", "authentication_error", "permission_error", "invalid_request_error",
+    "context_length_exceeded", "model_not_found", "content_policy_violation", "invalid_prompt",
+    "reasoning_deadline_exceeded",
 }
-USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 
 
 def _is_overflow(exc: Any) -> bool:
@@ -239,10 +235,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
         "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
-        "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
-                "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
-                "access token from the Google Cloud sign-in (Vertex AI)",
-        "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
+        "auth": "auto | api_key | none: auto uses the API key from api_key_env (or saved in auth.json), otherwise no "
+                "Authorization header",
+        "stream": "stream responses as server-sent events",
         "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
                             "every turn of the session to the same prompt cache",
         "reasoning_effort": "reasoning effort or persistent on supported Responses models",
@@ -717,30 +712,12 @@ class SessionBusy(RuntimeError):
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
-def plan_signs(cfg: dict[str, Any]) -> bool:
-    """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
-    config names a key of its own (`--api-key-env`): a gateway or a local server set as api_base must never be sent
-    the person's ChatGPT token. auth "chatgpt" asks for it outright."""
-    if str(cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
-        return False
-    mode = str(cfg.get("auth") or "auto")
-    if mode != "auto":
-        return mode == "chatgpt"
-    default = _providers.get(_providers.RESPONSES)
-    if str(cfg.get("api_base") or default.api_base).rstrip("/") != default.api_base.rstrip("/"):
-        return False
-    env = cfg.get("api_key_env")
-    if env and env != default.api_key_env and _providers.api_key(str(env)):
-        return False
-    return _auth.Store().has_login()
-
-
 def supports_persistent(cfg: dict[str, Any]) -> bool:
-    # The model name alone does not establish hosted clock support on a gateway or a ChatGPT plan.
+    # The model name alone does not establish hosted clock support on a gateway.
     api = _providers.Responses
     return ((cfg.get("provider") or api.name) == api.name and cfg.get("model") in api.PERSISTENT_MODELS
             and not cfg.get("gateway") and str(cfg.get("api_base") or api.api_base).rstrip("/") == api.api_base
-            and (cfg.get("auth") or "auto") in ("auto", "api_key") and not plan_signs(cfg))
+            and (cfg.get("auth") or "auto") in ("auto", "api_key"))
 
 
 def latest_deadline(items: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1203,12 +1180,8 @@ class Agent:
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
-        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        """The secret for the next call and which credential it is: "api_key" or "none"."""
         mode = str(self.cfg.get("auth") or "auto")
-        if mode == "google":
-            return _auth.google_token(force_refresh), "google"
-        if plan_signs(self.cfg):
-            return _auth.Store().access_token(force_refresh), "chatgpt"
         if mode in ("auto", "api_key"):
             key = _providers.request_key(_providers.key_env(self.cfg, self.provider))
             if key:
@@ -1324,20 +1297,18 @@ class Agent:
         detail = error_detail(exc.body) if exc.status else exc.body
         # a sentence ends with a full stop, unless it ends with a link, which the stop would break when clicked
         detail = detail if detail.endswith((".", "!", "?")) or re.search(r"https?://\S+$", detail) else detail + "."
-        chatgpt = self.meta.get("auth") == "chatgpt"
         env = _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
         if status == 401:
-            if not chatgpt and not env:
+            if not env:
                 # nothing was sent to refuse: the provider's own key stays with the provider's own address
                 return (f"{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that "
                         'holds the key for this address with --api-key-env (or "api_key_env" in config.json).')
-            fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
-                   f"Check the key in ${env}, or save a new one with {self.login_hint}.")
-            return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
+            return (f"{host} did not accept the API key (HTTP 401): {detail} "
+                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
         if status == 402 or exc.code == "insufficient_quota":
             return f"{host} says the account has no credit or quota left (HTTP {status}): {detail}"
         if status == 403:
@@ -1359,7 +1330,6 @@ class Agent:
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         if persistent and not supports_persistent(self.cfg):
             raise ModelError(0, PERSISTENT_UNAVAILABLE)
-        force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
         self._retry_waited = 0.0
@@ -1367,20 +1337,9 @@ class Agent:
         while True:
             self._check_cancel()
             retry_after, status, detail = None, None, ""
-            try:
-                token, kind = self.credentials(force_refresh)
-                if persistent and kind != "api_key":
-                    raise ModelError(0, PERSISTENT_UNAVAILABLE)
-            except _auth.NeedLogin:
-                raise
-            except _auth.AuthError as exc:
-                self._check_cancel()
-                if retries >= limit or not self._backoff(retry_delay(retries), f"sign-in refresh: {exc}", retries,
-                                                         max_retries=limit):
-                    raise self._gave_up(exc) from None
-                retries += 1
-                continue
-            force_refresh = False
+            token, kind = self.credentials()
+            if persistent and kind != "api_key":
+                raise ModelError(0, PERSISTENT_UNAVAILABLE)
             self.meta["auth"] = kind
             try:
                 return self._send_request(token, kind)
@@ -1394,9 +1353,6 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
-                    refreshed = force_refresh = True
-                    continue
                 if last.code in NON_RETRYABLE_CODES:
                     raise last from None
                 # HTTP 5xx has already used its request retries. Only server advice permits another batch.
@@ -1408,7 +1364,7 @@ class Agent:
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
             except StreamFailure as exc:
                 self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
+                last = ModelError(200, exc.body)
                 if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _is_overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
@@ -1949,9 +1905,6 @@ class Agent:
                     self.save_transcript()
                     self.save_meta()
                     continue
-                if exc.code == USAGE_LIMIT_CODE:
-                    return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
-                                                   f"of it). Manage usage: {_auth.USAGE_URL}")
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"

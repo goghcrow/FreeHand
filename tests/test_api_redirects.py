@@ -41,7 +41,7 @@ def api():
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
-@pytest.mark.parametrize("request_kind", ["get", "form", "model"])
+@pytest.mark.parametrize("request_kind", ["get", "model"])
 def test_api_requests_require_the_final_url(api, status, request_kind):
     url, paths = api
     agent = SimpleNamespace(cfg={}, user_agent="Freehand")
@@ -49,8 +49,6 @@ def test_api_requests_require_the_final_url(api, status, request_kind):
     def send(path):
         if request_kind == "get":
             return auth.get_json(url + path, timeout=2)
-        if request_kind == "form":
-            return auth.post_form(url + path, {}, timeout=2)
         return providers._post(agent, url + path, {}, {}, None)
 
     assert send("/direct") == {"ok": True}

@@ -27,7 +27,6 @@ freehand = "freehand.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyflakes>=3"]
-vertex = ["google-auth[requests]>=2,<3"]
 
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }

@@ -45,7 +45,6 @@ def isolated_home(tmp_path, monkeypatch):
     """Never read or write the real ~/.freehand (a real sign-in must not reach the fake servers)."""
     home = tmp_path / "freehand-home"
     monkeypatch.setenv("FREEHAND_HOME", str(home))
-    monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     return home
 

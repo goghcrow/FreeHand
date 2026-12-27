@@ -12,7 +12,7 @@ import pytest
 
 from fake_providers import FakeChat, _Server
 from fakes import FakeResponses, make_session, meta, say, send_json
-from freehand import __version__, cli
+from freehand import __version__
 from freehand.runtime import agent as runtime, auth, providers
 
 
@@ -166,30 +166,18 @@ def gateway():
         httpd.server_close()
 
 
-def test_model_list_and_sign_in_requests_pass_the_gateway_check(gateway):
+def test_model_list_requests_pass_the_gateway_check(gateway):
     url, seen = gateway
     assert auth.get_json(f"{url}/v1/models", "key") == {"data": [{"id": "m1"}]}
-    assert auth.post_form(f"{url}/oauth/token", {"grant_type": "refresh_token"}) == {"data": [{"id": "m1"}]}
-    assert seen == [("GET", "/v1/models", f"freehand/{__version__}"),
-                    ("POST", "/oauth/token", f"freehand/{__version__}")]
+    assert seen == [("GET", "/v1/models", f"freehand/{__version__}")]
 
 
 def test_standalone_auth_requests_pass_the_gateway_check(gateway):
     url, seen = gateway
     code = ("import sys; sys.path.insert(0, sys.argv[1]); import auth; "
-            "auth.get_json(sys.argv[2] + '/v1/models'); auth.post_form(sys.argv[2] + '/oauth/token', {})")
+            "auth.get_json(sys.argv[2] + '/v1/models')")
     result = subprocess.run([sys.executable, "-I", "-c", code, str(Path(auth.__file__).parent), url],
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     # Copied into a container the runtime has no package around it to ask for the version.
-    assert [agent for _, _, agent in seen] == ["freehand", "freehand"]
-
-
-def test_reasoning_check_sends_the_user_agent(tmp_path):
-    srv = FakeResponses([[say("17:45")], [say("17:45")]])
-    try:
-        cli.reasoning_round_trip("key", "m", srv.url + "/v1")
-    finally:
-        srv.close()
-    agents = [{k.lower(): v for k, v in h.items()}.get("user-agent") for h in srv.headers]
-    assert agents == [f"freehand/{__version__}"] * 2
+    assert [agent for _, _, agent in seen] == ["freehand"]

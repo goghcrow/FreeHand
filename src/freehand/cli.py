@@ -41,15 +41,9 @@ KEY_SERVICES = {
     "azure": ("Azure OpenAI", providers.RESPONSES, "AZURE_OPENAI_API_KEY"),
     "azure-claude": ("Azure Foundry Claude", providers.ANTHROPIC, "ANTHROPIC_FOUNDRY_API_KEY"),
 }
-GOOGLE_SERVICES = {"vertex": ("Google Vertex AI", providers.CHAT),
-                   "vertex-claude": ("Vertex AI Claude", providers.ANTHROPIC)}
 UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
                       "run `freehand` here once and trust the folder.")
 VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
-
-
-def plan_line() -> str:
-    return f"Using your ChatGPT plan. Manage usage: {auth.USAGE_URL}"
 
 
 def read_secret(prompt: str) -> str:
@@ -70,7 +64,7 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
              model: str | None = None) -> tuple[list[str], bool]:
     from freehand import session
     store = auth.Store()
-    others = store.has_login() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
     store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
@@ -107,28 +101,6 @@ def ask_places(args: argparse.Namespace, label: str) -> dict[str, str] | None:
     return places
 
 
-def login_google(args: argparse.Namespace) -> int:
-    from freehand import session
-    label, provider = GOOGLE_SERVICES[args.service]
-    problem = auth.google_problem()
-    if problem == auth.GOOGLE_INSTALL:
-        print(problem, file=sys.stderr)
-        return 1
-    try:
-        places = ask_places(args, label)
-    except KeyboardInterrupt:
-        print()
-        return 1
-    if places is None:
-        return 1
-    dropped = session.set_default_provider(provider, session.service_settings(args.service, places))
-    print(f"New sessions use {label} in the project {places['project']}" + (
-        f" (removed the previous provider's {', '.join(dropped)} from {session.settings_path()})." if dropped else "."))
-    if problem:
-        print(problem, file=sys.stderr)
-    return 0
-
-
 def login_key(args: argparse.Namespace, label: str, provider: str | None, name: str) -> int:
     from freehand import session
     preset = {} if args.key_env else session.SERVICES.get(args.service) or {}
@@ -162,81 +134,28 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
     return 0
 
 
-def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
-    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
-        return (f"This is a remote machine: the sign-in ends at 127.0.0.1:{port} here. Forward that port from "
-                f"your own computer first (ssh -L {port}:127.0.0.1:{port} <this host>), then open the link there.")
-    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
-        return (f"This is a container: the sign-in ends at 127.0.0.1:{port} inside it, which your browser cannot "
-                "reach. Sign in on your own machine instead (see docs/container.md), or publish the port.")
-    return None
-
-
 def cmd_login(args: argparse.Namespace) -> int:
-    if args.service in GOOGLE_SERVICES and not args.key_env:
-        return login_google(args)
     target = key_target(args)
-    if target:
-        return login_key(args, *target)
-    store = auth.Store()
-    hint = remote_sign_in(args.port)
-    if hint:
-        print(hint, file=sys.stderr)
-    try:
-        acct, first = auth.login(store, new_account=args.new_account, port=args.port,
-                                 open_browser=(lambda url: None) if args.no_browser or hint else None)
-    except auth.AuthError as exc:
-        print(f"Sign-in failed: {exc}", file=sys.stderr)
-        return 1
-    print(f"Signed in with ChatGPT as {acct.get('email') or acct['subject']}.")
-    if not acct.get("plan_usage"):
-        print("Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. Run "
-              "`freehand login` again and allow it, or use your own API key (`freehand login openai`).")
-        return 1
-    if first:
-        print("\nYou're using your ChatGPT plan\n"
-              "Freehand's requests count toward your ChatGPT plan usage. You can cap Freehand's weekly share or check "
-              f"your usage at {auth.USAGE_URL}\n")
-    print(plan_line())
-    if args.default:
-        from freehand import session
-        session.set_default_provider(providers.RESPONSES)
-    return 0
+    if target is None:
+        print(f"Unknown service {args.service!r}.", file=sys.stderr)
+        return 2
+    return login_key(args, *target)
 
 
 def cmd_logout(args: argparse.Namespace) -> int:
     store = auth.Store()
     target = key_target(args)
-    if target:
-        print(f"Removed the saved {target[0]} API key." if store.set_api_key(target[2], None)
-              else f"No {target[0]} API key is saved.")
-        return 0
-    if not store.active() or not store.active().get("refresh_token"):
-        print("Not signed in.")
-        return 0
-    if auth.logout(store):
-        print("Signed out; the refresh token was revoked.")
-    else:
-        print("Signed out locally, but revocation could not be confirmed. To be sure, disconnect Freehand in ChatGPT "
-              "Settings > Security and login > Sign in with ChatGPT.")
+    if target is None:
+        print(f"Unknown service {args.service!r}.", file=sys.stderr)
+        return 2
+    print(f"Removed the saved {target[0]} API key." if store.set_api_key(target[2], None)
+          else f"No {target[0]} API key is saved.")
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     from freehand import session
     store = auth.Store()
-    acct = store.active()
-    signed_in = bool(acct and acct.get("refresh_token"))
-    if signed_in:
-        print(f"Signed in with ChatGPT as {acct.get('email') or acct['subject']}")
-        if acct.get("plan_usage"):
-            print(plan_line())
-        else:
-            print("Plan usage is not enabled for this sign-in; run `freehand login` again and allow it.")
-        left = float(acct.get("expires_at") or 0) - time.time()
-        print(f"Access token: {'valid for %d min' % (left // 60) if left > 0 else 'expired'} (refreshed automatically)")
-    else:
-        print("Not signed in with ChatGPT (`freehand login`).")
     saved = store.api_keys()
     names = sorted({v[2] for v in KEY_SERVICES.values()} | set(saved))
     found = [(n, "environment" if os.environ.get(n) else "saved") for n in names if os.environ.get(n) or n in saved]
@@ -248,7 +167,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found else 1
+    return 0 if found else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -269,29 +188,17 @@ def cmd_models(args: argparse.Namespace) -> int:
     if gw:
         key = providers.request_key(str(gw.get("api_key_env") or ""))
         models = auth.list_models(key, str(gw["api_base"]))
-    elif mine and settings.get("auth") == "google":
-        print(auth.google_problem() or "Vertex AI does not list its models here; pass --model, like "
-              "google/gemini-4-neon or claude-opus-5-5.", file=sys.stderr)
-        return 1
     else:
         base = str((settings.get("api_base") if mine else None) or prov.api_base)
         cfg = {"provider": name, "api_base": base,
                **({"auth": settings["auth"]} if mine and settings.get("auth") else {}),
                **({"api_key_env": settings["api_key_env"]} if mine and settings.get("api_key_env") else {})}
-        if name == providers.RESPONSES and base.rstrip("/") == prov.api_base and runtime.plan_signs(cfg):
-            try:
-                token = auth.Store().access_token()
-            except auth.AuthError as exc:
-                print(exc, file=sys.stderr)
-                return 1
-            models = session.refresh_models(token, base)
-        else:
-            key = None if cfg.get("auth") == "none" else providers.request_key(providers.key_env(cfg, prov))
-            if not key and name != providers.CHAT and cfg.get("auth") != "none":
-                print(f"No credentials for {name}: run `freehand login` or set {prov.api_key_env}.", file=sys.stderr)
-                return 1
-            models = (session.refresh_models(key or "", base, name) if name == providers.ANTHROPIC
-                      else auth.list_models(key, base))
+        key = None if cfg.get("auth") == "none" else providers.request_key(providers.key_env(cfg, prov))
+        if not key and name != providers.CHAT and cfg.get("auth") != "none":
+            print(f"No credentials for {name}: run `freehand login {name}` or set {prov.api_key_env}.", file=sys.stderr)
+            return 1
+        models = (session.refresh_models(key or "", base, name) if name == providers.ANTHROPIC
+                  else auth.list_models(key, base))
     for m in models:
         if m.get("visibility", "list") == "list" and m.get("slug"):
             print(m["slug"])
@@ -814,21 +721,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key-env", help="environment variable holding the API key")
 
     sub = parser.add_subparsers(dest="command")
-    p = sub.add_parser("login", help="sign in with ChatGPT, or save an API key (`login openai`, `login anthropic`)")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *KEY_SERVICES, *GOOGLE_SERVICES])
+    p = sub.add_parser("login", help="save an API key (`login openai`, `login anthropic`, ...)")
+    p.add_argument("service", nargs="?", default="openai", choices=[*KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="save key under this environment variable name")
     p.add_argument("--default", action="store_true", help="make this the default provider for new sessions")
     p.add_argument("--region", help="region for Bedrock")
     p.add_argument("--resource", help="resource name for Azure")
     p.add_argument("--deployment", help="deployment name for Azure")
-    p.add_argument("--project", help="Google Cloud project for Vertex AI")
-    p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
-    p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
-    p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
     p.set_defaults(func=cmd_login)
 
-    p = sub.add_parser("logout", help="revoke ChatGPT sign-in or remove a saved API key")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", *KEY_SERVICES])
+    p = sub.add_parser("logout", help="remove a saved API key")
+    p.add_argument("service", nargs="?", default="openai", choices=[*KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="remove key saved under this variable name")
     p.set_defaults(func=cmd_logout)
 

@@ -9,7 +9,6 @@ import contextlib
 import json
 import os
 import platform
-import re
 import subprocess
 import threading
 import time
@@ -40,64 +39,18 @@ RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
 INSTRUCTION_FALLBACKS = ["CLAUDE.md"]          # setting `instruction_fallbacks`: read when a directory has no AGENTS.md
-# Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
-# Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
+# Built-in API-key presets for `freehand login <service>`. Any other OpenAI/Anthropic-compatible endpoint can be
+# configured directly via `--provider` / `--api-base` / `--api-key-env` (or ~/.freehand/config.json).
 SERVICES: dict[str, dict[str, Any]] = {
     "openai": {"label": "OpenAI", "provider": providers.RESPONSES, "api_key_env": "OPENAI_API_KEY"},
     "anthropic": {"label": "Anthropic", "provider": providers.ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"},
     "openrouter": {"label": "OpenRouter", "provider": providers.CHAT, "api_key_env": "OPENROUTER_API_KEY",
                    "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"},
-    "aimlapi": {"label": "AI/ML API", "provider": providers.CHAT, "api_key_env": "AIMLAPI_API_KEY",
-                "api_base": "https://api.aimlapi.com/v1", "model": "anthropic/claude-opus-5.5"},
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
-               "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
-               "model": "gemini-4-neon"},
+               "api_base": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-4-neon"},
     "deepseek": {"label": "DeepSeek", "provider": providers.CHAT, "api_key_env": "DEEPSEEK_API_KEY",
                  "api_base": "https://api.deepseek.com/v1", "model": "deepseek-v4-pro"},
-    "kimi": {"label": "Moonshot Kimi", "provider": providers.CHAT, "api_key_env": "MOONSHOT_API_KEY",
-             "api_base": "https://api.moonshot.ai/v1", "model": "kimi-k3.1-pro"},
-    "kimi-cn": {"label": "Moonshot Kimi (CN)", "provider": providers.CHAT, "api_key_env": "MOONSHOT_API_KEY",
-                "api_base": "https://api.moonshot.cn/v1", "model": "kimi-k3.1-pro"},
-    "qwen": {"label": "Alibaba Qwen", "provider": providers.CHAT, "api_key_env": "DASHSCOPE_API_KEY",
-             "api_base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "model": "qwen3.8-max"},
-    "qwen-cn": {"label": "Alibaba Qwen (CN)", "provider": providers.CHAT, "api_key_env": "DASHSCOPE_API_KEY",
-                "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen3.8-max"},
-    "zai": {"label": "Z.ai GLM", "provider": providers.CHAT, "api_key_env": "ZAI_API_KEY",
-            "api_base": "https://api.z.ai/api/paas/v4", "model": "glm-5.3"},
-    "zhipu": {"label": "Zhipu GLM (CN)", "provider": providers.CHAT, "api_key_env": "ZHIPU_API_KEY",
-              "api_base": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-5.3"},
-    "minimax": {"label": "MiniMax", "provider": providers.CHAT, "api_key_env": "MINIMAX_API_KEY",
-                "api_base": "https://api.minimax.io/v1", "model": "MiniMax-M3"},
-    "minimax-cn": {"label": "MiniMax (CN)", "provider": providers.CHAT, "api_key_env": "MINIMAX_API_KEY",
-                   "api_base": "https://api.minimax.cn/v1", "model": "MiniMax-M3"},
-    "xai": {"label": "xAI", "provider": providers.CHAT, "api_key_env": "XAI_API_KEY",
-            "api_base": "https://api.x.ai/v1", "model": "grok-4.7"},
-    "groq": {"label": "Groq", "provider": providers.CHAT, "api_key_env": "GROQ_API_KEY",
-             "api_base": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
-    "mistral": {"label": "Mistral", "provider": providers.CHAT, "api_key_env": "MISTRAL_API_KEY",
-                "api_base": "https://api.mistral.ai/v1", "model": "mistral-large-4"},
-    # A Bedrock API key is sent as the Anthropic SDK's key or a bearer token; both routes have no GET /models, and
-    # which models an account may call depends on the account and its region, so the model is only a starting point.
-    "bedrock": {"label": "Amazon Bedrock", "provider": providers.ANTHROPIC, "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
-                "api_base": "https://bedrock-runtime.{region}.amazonaws.com/anthropic", "region": "us-east-1",
-                "model": "global.anthropic.claude-opus-5-5"},
-    "bedrock-openai": {"label": "Bedrock (OpenAI API)", "provider": providers.CHAT,
-                       "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
-                       "api_base": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", "region": "us-east-1",
-                       "model": "openai.gpt-oss-120b-1:0"},
-    # Azure names a model by the deployment the person made of it, so the model is asked for ("deployment") and the
-    # preset's is only the name offered first. Each key variable is the one its vendor's own SDK reads.
-    "azure": {"label": "Azure OpenAI", "provider": providers.RESPONSES, "api_key_env": "AZURE_OPENAI_API_KEY",
-              "api_base": "https://{resource}.openai.azure.com/openai/v1", "model": DEFAULT_MODEL, "deployment": True},
-    "azure-claude": {"label": "Azure Foundry Claude", "provider": providers.ANTHROPIC,
-                     "api_key_env": "ANTHROPIC_FOUNDRY_API_KEY",
-                     "api_base": "https://{resource}.services.ai.azure.com/anthropic", "model": "claude-opus-5-5",
-                     "deployment": True},
 }
-# What a preset's address leaves open ("{region}"), filled in at sign-in: the pattern a value must match, so that no
-# value can move the address to another host, and how one is described.
-PLACES = {"region": (re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}"), "a region name like us-east-1"),
-          "resource": (re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"), "a resource name like my-resource")}
 # Built-in fallback context windows; models.json is preferred when present.
 CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
                    "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
@@ -274,44 +227,12 @@ def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
         write_settings(data)
 
 
-def service_places(service: str) -> dict[str, str]:
-    """What *service*'s address leaves open, each with the value offered first: a region or a project from the
-    setting the vendor's own tools read, else the preset's; nothing for a resource, whose name only the person
-    knows."""
-    preset = SERVICES.get(service) or {}
-    places = {}
-    for place in re.findall(r"\{(\w+)\}", str(preset.get("api_base") or "")):
-        names = {"region": ("AWS_REGION", "AWS_DEFAULT_REGION")}.get(place, ())
-        value = next((os.environ[name].strip() for name in names
-                      if PLACES[place][0].fullmatch(os.environ.get(name, "").strip())), "")
-        places[place] = value or str(preset.get(place) or "")
-    return places
-
-
-def place_problem(place: str, value: str) -> str | None:
-    """What is wrong with *value* for an address's *place*, in words for the person; None when nothing is."""
-    pattern, what = PLACES[place]
-    if not value:
-        return f"Enter {what}."
-    return None if pattern.fullmatch(value) else f"{value!r} is not {what}."
-
-
-def service_settings(service: str, places: dict[str, str] | None = None, model: str | None = None) -> dict[str, Any]:
-    """What a key service sets besides its provider: its address (with *places* filled in), the variable its key is
-    saved under and its model (*model*, an Azure deployment's name, else the preset's). Nothing for the two whose
-    provider is the service. ValueError when a place is missing or malformed."""
+def service_settings(service: str) -> dict[str, Any]:
+    """Extra provider settings for a built-in *service* preset (empty for direct OpenAI/Anthropic)."""
     preset = SERVICES.get(service) or {}
     if not preset.get("api_base"):
         return {}
-    base = str(preset["api_base"])
-    for place, offered in service_places(service).items():
-        value = str((places or {}).get(place) or offered).strip()
-        problem = place_problem(place, value)
-        if problem:
-            raise ValueError(problem)
-        base = base.replace("{" + place + "}", value)
-    return {"api_base": base, **{k: preset[k] for k in ("api_key_env", "model", "auth") if k in preset},
-            **({"model": model} if model else {})}
+    return {k: preset[k] for k in ("api_base", "api_key_env", "model") if k in preset}
 
 
 def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list[str]:

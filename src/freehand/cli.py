@@ -14,33 +14,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, safepath
+from freehand import __version__, safepath, session as session_mod
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, calltrace, osutil, providers
 
-KEY_SERVICES = {
-    "openai": ("OpenAI", providers.RESPONSES, "OPENAI_API_KEY"),
-    "anthropic": ("Anthropic", providers.ANTHROPIC, "ANTHROPIC_API_KEY"),
-    "openrouter": ("OpenRouter", providers.CHAT, "OPENROUTER_API_KEY"),
-    "aimlapi": ("AI/ML API", providers.CHAT, "AIMLAPI_API_KEY"),
-    "gemini": ("Google Gemini", providers.CHAT, "GEMINI_API_KEY"),
-    "deepseek": ("DeepSeek", providers.CHAT, "DEEPSEEK_API_KEY"),
-    "kimi": ("Moonshot Kimi", providers.CHAT, "MOONSHOT_API_KEY"),
-    "kimi-cn": ("Moonshot Kimi (CN)", providers.CHAT, "MOONSHOT_API_KEY"),
-    "qwen": ("Alibaba Qwen", providers.CHAT, "DASHSCOPE_API_KEY"),
-    "qwen-cn": ("Alibaba Qwen (CN)", providers.CHAT, "DASHSCOPE_API_KEY"),
-    "zai": ("Z.ai GLM", providers.CHAT, "ZAI_API_KEY"),
-    "zhipu": ("Zhipu GLM (CN)", providers.CHAT, "ZHIPU_API_KEY"),
-    "minimax": ("MiniMax", providers.CHAT, "MINIMAX_API_KEY"),
-    "minimax-cn": ("MiniMax (CN)", providers.CHAT, "MINIMAX_API_KEY"),
-    "xai": ("xAI", providers.CHAT, "XAI_API_KEY"),
-    "groq": ("Groq", providers.CHAT, "GROQ_API_KEY"),
-    "mistral": ("Mistral", providers.CHAT, "MISTRAL_API_KEY"),
-    "bedrock": ("Amazon Bedrock", providers.ANTHROPIC, "AWS_BEARER_TOKEN_BEDROCK"),
-    "bedrock-openai": ("Bedrock (OpenAI API)", providers.CHAT, "AWS_BEARER_TOKEN_BEDROCK"),
-    "azure": ("Azure OpenAI", providers.RESPONSES, "AZURE_OPENAI_API_KEY"),
-    "azure-claude": ("Azure Foundry Claude", providers.ANTHROPIC, "ANTHROPIC_FOUNDRY_API_KEY"),
-}
 UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
                       "run `freehand` here once and trust the folder.")
 VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
@@ -56,21 +33,21 @@ def read_secret(prompt: str) -> str:
 def key_target(args: argparse.Namespace) -> tuple[str, str | None, str] | None:
     if args.key_env:
         return args.key_env, None, args.key_env
-    return KEY_SERVICES.get(args.service)
+    spec = session_mod.SERVICES.get(args.service)
+    return (spec["label"], spec["provider"], spec["api_key_env"]) if spec else None
 
 
 def save_key(label: str, provider: str | None, name: str, key: str, default: bool = False,
-             service: str | None = None, places: dict[str, str] | None = None,
-             model: str | None = None) -> tuple[list[str], bool]:
+             service: str | None = None) -> tuple[list[str], bool]:
     from freehand import session
     store = auth.Store()
-    others = any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = any(providers.api_key(v["api_key_env"]) for v in session.SERVICES.values())
     store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
     if provider is None:
         return said + [f'Name it in the settings that use it: "api_key_env": "{name}".'], False
-    extra = session.service_settings(service or "", places, model)
+    extra = session.service_settings(service or "")
     settings = session.load_settings()
     current = settings.get("provider") or providers.RESPONSES
     same_service = current == provider and all(settings.get(k) == v for k, v in extra.items() if k != "model")
@@ -82,38 +59,8 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     return said, not same_service
 
 
-def read_line(prompt: str, offered: str = "") -> str:
-    if not sys.stdin.isatty():
-        return offered
-    print(f"{prompt} [{offered}]: " if offered else f"{prompt}: ", end="", flush=True)
-    return sys.stdin.readline().strip() or offered
-
-
-def ask_places(args: argparse.Namespace, label: str) -> dict[str, str] | None:
-    from freehand import session
-    places: dict[str, str] = {}
-    for place, offered in ({} if args.key_env else session.service_places(args.service)).items():
-        places[place] = (getattr(args, place, None) or read_line(f"{label} {place}", offered)).strip()
-        problem = session.place_problem(place, places[place])
-        if problem:
-            print(problem + (f" Pass --{place}." if not places[place] else ""), file=sys.stderr)
-            return None
-    return places
-
-
 def login_key(args: argparse.Namespace, label: str, provider: str | None, name: str) -> int:
     from freehand import session
-    preset = {} if args.key_env else session.SERVICES.get(args.service) or {}
-    model = None
-    try:
-        places = ask_places(args, label)
-        if places is None:
-            return 1
-        if preset.get("deployment"):
-            model = (args.deployment or read_line(f"{label} deployment name", str(preset.get("model") or ""))).strip()
-    except KeyboardInterrupt:
-        print()
-        return 1
     try:
         key = read_secret(f"{label} API key (not shown): ")
     except (EOFError, KeyboardInterrupt):
@@ -122,14 +69,12 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
     if not key:
         print("No key given; nothing was saved.", file=sys.stderr)
         return 1
-    said, other_default = save_key(label, provider, name, key, default=args.default, service=args.service,
-                                   places=places, model=model)
+    said, other_default = save_key(label, provider, name, key, default=args.default, service=args.service)
     print("\n".join(said))
     if other_default:
-        extra = session.service_settings(args.service or "", places, model)
+        extra = session.service_settings(args.service or "")
         flags = f"--provider {provider}" + (
-            f" --api-base {extra['api_base']} --api-key-env {name}" if extra.get("api_base") else "") + (
-            f" --model {extra['model']}" if preset.get("deployment") else "")
+            f" --api-base {extra['api_base']} --api-key-env {name}" if extra.get("api_base") else "")
         print(f"Use it with `freehand {flags}`, or make it the default: `freehand login {args.service} --default`.")
     return 0
 
@@ -157,7 +102,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     from freehand import session
     store = auth.Store()
     saved = store.api_keys()
-    names = sorted({v[2] for v in KEY_SERVICES.values()} | set(saved))
+    names = sorted({v["api_key_env"] for v in session.SERVICES.values()} | set(saved))
     found = [(n, "environment" if os.environ.get(n) else "saved") for n in names if os.environ.get(n) or n in saved]
     for name, where in found:
         print(f"API key {name}: {where}")
@@ -712,17 +657,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key-env", help="environment variable holding the API key")
 
     sub = parser.add_subparsers(dest="command")
+    services = [*session_mod.SERVICES]
     p = sub.add_parser("login", help="save an API key (`login openai`, `login anthropic`, ...)")
-    p.add_argument("service", nargs="?", default="openai", choices=[*KEY_SERVICES])
+    p.add_argument("service", nargs="?", default="openai", choices=services)
     p.add_argument("--key-env", metavar="NAME", help="save key under this environment variable name")
     p.add_argument("--default", action="store_true", help="make this the default provider for new sessions")
-    p.add_argument("--region", help="region for Bedrock")
-    p.add_argument("--resource", help="resource name for Azure")
-    p.add_argument("--deployment", help="deployment name for Azure")
     p.set_defaults(func=cmd_login)
 
     p = sub.add_parser("logout", help="remove a saved API key")
-    p.add_argument("service", nargs="?", default="openai", choices=[*KEY_SERVICES])
+    p.add_argument("service", nargs="?", default="openai", choices=services)
     p.add_argument("--key-env", metavar="NAME", help="remove key saved under this variable name")
     p.set_defaults(func=cmd_logout)
 

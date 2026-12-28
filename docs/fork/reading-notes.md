@@ -1,6 +1,6 @@
 # FreeHand `kernel` 分支源码精读笔记
 
-> 基线：`kernel` 分支（`a605df9`，`src/` 共 22 个 `.py` 文件、8,646 行，其中 `runtime/` 5,106 行，仅依赖 `anthropic`，其余全 Python 3.9+ 纯标准库）。
+> 基线：`kernel` 分支（第三轮收口后 `f438f54`，`src/` 共 21 个 `.py` 文件、7,965 行，其中 `runtime/` 5,046 行，零静态大表，仅依赖 `anthropic`，其余全 Python 3.9+ 纯标准库）。
 >
 > 目标：沉淀核心机制、隐蔽边界与工程细节，方便后续复盘与在 `exp/*` 分支开展二次改造。
 
@@ -12,18 +12,17 @@
 用户 / 编排器
   │
   ▼
-cli.py (827L) ──► repl.py (379L): run_headless(-p / --json) | run_repl(行式 REPL)
+cli.py (751L) ──► repl.py (378L): run_headless(-p / --json) | run_repl(行式 REPL)
   │                    │
   │                    ├──► usercommands.py (161L): /cmd 展开 & 行内 /skill 触发
-  │                    ├──► hooks.py (298L): pre_bash / post_bash / post_turn 钩子挂载
-  │                    └──► session.py (1,041L): 信任边界、config.json、context_block()、fork()
-  │                                 ├──► modelmetadata.py (172L): 离线窗口/effort 元数据
+  │                    ├──► hooks.py (133L): pre_bash / post_bash / post_turn 钩子挂载
+  │                    └──► session.py (834L): 信任边界、config.json、context_block()、fork()
   │                                 ├──► safepath.py (95L): 防符号链接越权读写删
   │                                 └──► mcp.py (559L): bash-based MCP CLI + 持久化 daemon
   ▼
-runtime/ (5,106L，Python 3.9 纯标准库，可独立拷入容器执行)
-  ├──► agent.py (2,039L): 单 bash ReAct 主循环、transcript.json 热编辑/回滚、三层重试、崩溃自愈、计费
-  ├──► providers.py (1,895L): Responses / Anthropic / Chat 原生格式适配、_StallWatch、Cache 断点与 Keepalive
+runtime/ (5,046L，Python 3.9 纯标准库，可独立拷入容器执行)
+  ├──► agent.py (1,986L): 单 bash ReAct 主循环、transcript.json 热编辑/回滚、三层重试、崩溃自愈、计费
+  ├──► providers.py (1,888L): Responses / Anthropic / Chat 原生格式适配、_StallWatch、Cache 断点与 Keepalive
   ├──► wsclient.py (217L): 零依赖 RFC 6455 WebSocket + HTTP CONNECT 代理（支撑 response.steer 轮中插话）
   ├──► tcp.py (92L): 纯标准库 Happy Eyeballs 多 IP 错峰建连
   ├──► imagefiles.py (240L): 本地图片 SHA-256 内容寻址快照冻结与帧完整性校验
@@ -145,15 +144,11 @@ FreeHand 刻意不替模型做任务规划、不内建子 Agent、不做框架�
 - **`response.steer` 轮中插话**：通过 `early` / `pending` / `accepted` / `consumed` 四状态队列在模型思考输出中途注入用户新输入，服务端分片续写时将插话精准插入两段输出之间并分段记账；若前段以 `function_call` 结束则留回 `inbox` 顺延下轮；且纯文本插话绝不超车排在前面的图片消息。
 - **`tcp.py`（92 行）**：纯标准库 Happy Eyeballs——IPv6/IPv4 交错排列，250ms 错峰非阻塞竞速，先连上者胜出、其余关闭，每 100ms 检 `check_cancel()`。
 
-### 4.2 Persistent 24h 推理时钟
-- 仅开放给原生 OpenAI Responses API + `PERSISTENT_MODELS` + API Key；注入 `reasoning.experimental.persistent.deadline="24h"` 与 `{"type": "clock"}` 工具。
-- 严格 **Fail-Closed**：`deadline` 被编辑篡改、返回 `reasoning_deadline_exceeded` 或缺少 deadline 时一律报错停机，绝不静默降级或重试。
-
-### 4.3 本地图片快照冻结（`imagefiles.py`，240 行）
+### 4.2 本地图片快照冻结（`imagefiles.py`，240 行）
 - **`capture()`**：仅允许 `workdir` / `tmp` / `session/images` 内常规文件（拒符号链接）；无第三方库纯字节校验图片帧完整性（PNG 逐 chunk 验 CRC32 到 `IEND`、JPEG 验 SOS/EOI、GIF 验 trailer、WEBP 验 RIFF 长度，防半成品截屏）；按 SHA-256 原子存入 `session/image-blobs/<sha256>`，在 `transcript.json` 中替换为短引用 `freehand-image:<sha256>`。
 - **`outgoing()`**：发包前一刻才复验哈希并按当前协议展开为 base64，既保持 `transcript.json` 轻量可编辑，又支持跨协议无缝迁移。
 
-### 4.4 字节级无损增量追踪（`calltrace.py`，182 行）
+### 4.3 字节级无损增量追踪（`calltrace.py`，182 行）
 - 存放在 session 之外的 `~/.freehand/trace/<sid>/`（防止模型偷看被自己裁剪掉的旧上下文）。
 - **`blobs.jsonl` + `requests.jsonl`**：按 JSON SHA-256 去重存每个 item 与 `frame`；每次请求仅记 `keep`（复用上次前缀长度）+ `add`（新增哈希）+ 实际发包 `sha`；动态移动的 Anthropic `cache_points` 单独存储，避免破坏历史 item 去重。
 - 支持 `freehand trace --verify` 逐条重建并比对整包 SHA-256，并完整记录每次 `kind="edit"` 的 `removed`/`added`/`after` 差异，非常适合上下文管理策略研究。
@@ -170,27 +165,26 @@ FreeHand 刻意不替模型做任务规划、不内建子 Agent、不做框架�
   - `serve_daemon()` + `PersistentClient`：为慢启动 stdio 服务起后台守护进程，监听 0600 权限 Unix Domain Socket（路径含配置签名且防 macOS 104 字节限制），用 `flock` 防并发多启、用 `(st_dev, st_ino)` 防旧进程误删新 socket、空闲 300s 自动退出。
 - **防死循环分页与非文本落盘**：`tools/list` 上限 50 页并检测重复 cursor；图片/音频响应自动落盘临时文件并把路径交给模型。
 
-### 5.2 `hooks.py`（298 行）：人类侧生命周期钩子
+### 5.2 `hooks.py`（133 行）：人类侧生命周期钩子
 - **只读 `~/.freehand/config.json`**，绝不加载仓库内配置（防未信任仓库任意代码执行）。
 - 5 个事件：`on_session_start`、`on_session_end`、`pre_bash`（唯一阻塞事件，非零退出即拦截并把 stderr/stdout 返回给模型）、`post_bash`、`post_turn`。
 - **防后台子进程卡死 EOF**：`_run_shell_json()` 刻意用 `tempfile.TemporaryFile()` 替代 `subprocess.PIPE` 作为 stdin/stdout/stderr，因此 hook 启动的后台子进程不会因持有管道 fd 而把 hook 拖到超时。
 - 通过 `attach(agent, session_dir, cwd)` 反向注入回调，保持 `runtime/` 零依赖外围层。
 
-### 5.3 `session.py`（1,041 行）：信任边界与首条消息上下文组装
+### 5.3 `session.py`（834 行）：信任边界与首条消息上下文组装
 - **防恶意 `.git/config`**：所有内部 git 探测固定使用 `git -c core.fsmonitor=false`。
 - **信任一次冻结**：`create()` 时把 `trust(cwd)` 结果写入 `config["project_instructions"]`，未信任目录绝不加载项目 `AGENTS.md` / `CLAUDE.md`、项目 Skills 或项目斜杠命令。
 - **一次性 `<context>` 注入**：`context_block()` 仅拼在首条用户消息前（`<environment>` + `<user_instructions>` + 仓库根到 cwd 逐级 `<project_instructions>` + `<skills>` 目录列表 + `<mcp_servers>`），后续轮次不再重复注入，稳定命中前缀缓存。
 - **防 OOM 读技能头**：`_skill_lines()` 以 64 KiB 硬预算流式解析 `SKILL.md` frontmatter，未见闭合 `---` 时自动禁用 `model_invocation`（防截断漏读 `disable-model-invocation: true`）。
 - **无损分支 `fork()`**：复制 `config.json`、`prompt.md`、`images/`、`image-blobs/`、按完整换行截断的 `log/journal.jsonl`（防另一进程写半行），再用 `Agent` 重建哈希一致的 `transcript.json`。
 
-### 5.4 `usercommands.py`（161 行）与 `modelmetadata.py`（172 行）与 `safepath.py`（95 行）
+### 5.4 `usercommands.py`（161 行）与 `safepath.py`（95 行）
 - **`usercommands.py`**：`/` 命令本质是纯文本模板展开（优先级：内置 `/init` `/review` < Skills < `~/.freehand/commands/*.md` < 项目 `.freehand/commands/*.md`，且不覆盖内置控制命令）；`prose()` 剥离代码块与行内反引号，避免代码里的 `/foo` 误触发行内 Skill。
-- **`modelmetadata.py`**：离线元数据与 `models.dev` 聚合器——当多个供应商报告不同限制时取**最保守交集**（`min` 窗口/输出上限、模态求交、`reasoning` 全为真才算支持）。
 - **`safepath.py`**：从可信根逐段 `os.lstat()` 验证中间无符号链接，结合 `O_NOFOLLOW` 与 fd-based `shutil.rmtree`，保护 `sessions rm`、`gc` 和锁文件操作。
 
-### 5.5 `repl.py`（379 行）与 `cli.py`（827 行）
+### 5.5 `repl.py`（378 行）与 `cli.py`（751 行）
 - `repl.py` 是 `kernel` 分支的极简纯标准库驱动壳：提供 `-p --json` 的 `JsonEvents`（稳定 NDJSON 事件流）、`PlainRenderer`（零终端控制符）、`run_headless()` 与 `run_repl()`（基于 `input()`/`readline`，10 个内置 `/` 命令，退出时 `_discard_unused()` 清理空会话和空 trace）。
-- `cli.py` 提供 `login`/`logout`/`status`/`models`/`sessions`/`trace`/`skills`/`mcp`/`doctor`/`gc` 等核心子命令，纯 API Key 驱动。
+- `cli.py` 提供 `login`/`logout`/`status`/`models`/`sessions`/`trace`/`skills`/`mcp`/`doctor`/`gc` 等核心子命令，纯 API Key 驱动（内置 5 项核心服务预设：`openai`、`anthropic`、`openrouter`、`gemini`、`deepseek`，其余均可通过 `--key-env` / `--provider` / `--api-base` 接入）。
 
 ---
 
@@ -202,4 +196,3 @@ FreeHand 刻意不替模型做任务规划、不内建子 Agent、不做框架�
 | 实验上下文管理/记忆策略 | `runtime/agent.py`（`run_turn`、`status_line`）+ `prompt.md` | 配合 `calltrace.py` 的 `edit` 事件与 `freehand trace` 量化评估 token/命中率 |
 | 外接自研 UI 或多 Agent 编排器 | `repl.py`（`JsonEvents`）或直接 import `Agent` + 挂 `observer` | `freehand -p --json` 已有结构化 NDJSON 协议；进程内可直接复用 `Agent.observer` + `queue_message()` |
 | 单协议极致精简版（~4k 行） | `runtime/providers.py` + `session.py` | 若只用单一协议，可只留一个 Provider 类、删掉 `convert()` 与另外两家适配代码 |
-| 顺手发现的小待修项 | `repl.py`（`run_repl`） | `_open_session()` 内的 `hooks.attach()` 已发一次 `on_session_start`，`run_repl()` 下一行又发了一次，后续改造可去重 |

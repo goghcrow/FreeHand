@@ -15,7 +15,7 @@ upstream/main (microsoft/FreeHand 官方主线)
     │
     ▼
   lean      ← 公共精简底座（各定制版本共享）
-    ├──► kernel   ← Profile 2：极简研究/魔改内核版（~8.6k 行，纯 API Key，零重型 UI/Web）
+    ├──► kernel   ← Profile 2：极简研究/魔改内核版（~8.0k 行，纯 API Key，零大表，零重型 UI/Web）
     ├──► (future) tui  ← 可选 Profile 1：保留完整终端 TUI、砍掉 Web/ACP
     └──► (future) exp/* ← 基于 kernel 的实验与二次改造分支
 ```
@@ -26,7 +26,7 @@ upstream/main (microsoft/FreeHand 官方主线)
 |---|---|---|---|---|
 | `main` | `upstream/main` | 官方纯净镜像 | 无 | 永远只通过 `git merge --ff-only upstream/main` 更新 |
 | `lean` | `main` | 通用精简底座 | 非中英文 README；Electron `desktop/` 壳及工作流/测试；GitHub Copilot 桥接；Windows “保壳去肉 + 删外围”（`osutil.py` 保留签名收窄为纯 POSIX，移除 `winpty.py`/`install.ps1`/`docs/windows.md` 与 Windows CI） | 保留 CLI/TUI/Web/MCP/ACP/Snapshots 全能力；`osutil.*` 接口签名不变 |
-| `kernel` | `lean` | **极简研究/魔改内核版**（Profile 2） | 第一轮移除 Web/Workbench/Terminals、`control.py`、ACP、重型 TUI、`snapshots.py`、`export.py`、`mcp_oauth.py`、`stats`/`updates`/`limits`/`suggestions`/`harbor` 等，换用纯 stdlib `repl.py` + 精简 `cli.py`；第二轮进一步移除 `connections.py`、`session.py` 残留死代码、`runtime/compaction.py`，并将 `runtime/auth.py` 精简为纯 API Key 模式（移除 ChatGPT OAuth 与 Vertex ADC） | **`src/freehand/runtime/` 核心循环与协议层保持与官方高度同构**（Python 3.9 纯标准库），保留 `mcp.py`、`hooks.py`，仅依赖 `anthropic` |
+| `kernel` | `lean` | **极简研究/魔改内核版**（Profile 2） | 第一轮移除 Web/Workbench/Terminals、`control.py`、ACP、重型 TUI、`snapshots.py`、`export.py`、`mcp_oauth.py`、`stats`/`updates`/`limits`/`suggestions`/`harbor` 等，换用纯 stdlib `repl.py` + 精简 `cli.py`；第二轮移除 `connections.py`、`session.py` 死代码、`runtime/compaction.py` 及 OAuth/Vertex（纯 API Key）；第三轮移除 `StatusLineCommand`、`tools_gate`/`user_input`、1.39 MB `model-metadata.json` + `modelmetadata.py`、Persistent 24h 时钟并精简云厂商预设至 5 项 | **`src/freehand/runtime/` 核心循环与三协议层保持与官方高度同构**（Python 3.9 纯标准库），保留 `mcp.py`、`hooks.py`，仅依赖 `anthropic` |
 
 ---
 
@@ -60,7 +60,8 @@ git diff kernel..main -- src/freehand/runtime/
 - [x] `lean` 第一轮裁剪：多语言 README、Electron `desktop/`、Copilot 桥接、Windows 保壳去肉 + 删外围
 - [x] `docs/fork/` 文档落盘（`branches.md`、`module-map.md`、`kernel.md`）
 - [x] `kernel` 第一轮构建完成：无头 `-p` + `--json` + 极简行式 REPL，保留 `runtime/`、`mcp.py`、`hooks.py`
-- [x] `kernel` 第二轮内核瘦身完成：移除 `connections.py`、`session.py` 死代码、`runtime/compaction.py`，并将 `auth.py` 精简为纯 API Key 模式（总计 `src/` 降至 8,646 行）
+- [x] `kernel` 第二轮内核瘦身完成：移除 `connections.py`、`session.py` 死代码、`runtime/compaction.py`，并将 `auth.py` 精简为纯 API Key 模式（`src/` 降至 8,646 行）
 - [x] 全栈源码精读完成并沉淀至 `docs/fork/reading-notes.md`（覆盖 `runtime/` 核心 4 讲 + 外围壳层第 5 讲）
+- [x] `kernel` 第三轮甜点收口完成：移除 `StatusLineCommand`、`tools_gate`/`user_input`、1.39 MB `model-metadata.json` + `modelmetadata.py`、Persistent 24h 时钟，精简云厂商预设至 5 项（`src/` 降至 **7,965 行**、21 个 `.py` 文件）
 - [ ] **下一步**：
   1. 基于 `kernel` 拉出 `exp/*` 分支开展具体的 Agent Harness 魔改与实验。

@@ -51,9 +51,10 @@ git log lean..main --oneline -- src/freehand/runtime/ src/freehand/prompt.md
 git diff kernel..main -- src/freehand/runtime/
 ```
 
-### 3. 按需移植到 `lean` 或 `kernel`
+### 3. 按需移植到 `lean`、`kernel` 与 `annotated`
+- **完整分层同步 SOP**（含 `lean` 清理规则、`kernel` 白名单筛选与 `sync/kernel` 水位标签、`annotated` 增量合并与 `scripts/verify-annotated.py` 验真）详见 [`docs/fork/sync-workflow.md`](./sync-workflow.md)。
 - **不建议直接把 `main` 全量 merge 到 `kernel`**（会拉回已被裁剪的 Web/Desktop/TUI 代码）。
-- 推荐做法：针对关心的官方 commit（尤其是 `src/freehand/runtime/` 的修复、新模型协议兼容、缓存/重试优化），在目标分支按需 `git cherry-pick <commit>` 或只挑选相关文件变更。
+- 推荐做法：针对关心的官方 commit（尤其是 `src/freehand/runtime/` 的修复、新模型协议兼容、缓存/重试优化），在目标分支按需 `git cherry-pick -x <commit>` 或只挑选相关文件变更。
 
 ---
 
@@ -66,5 +67,6 @@ git diff kernel..main -- src/freehand/runtime/
 - [x] 全栈源码精读完成并沉淀至 `docs/fork/reading-notes.md`（覆盖 `runtime/` 核心 4 讲 + 外围壳层第 5 讲）
 - [x] `kernel` 第三轮甜点收口完成：移除 `StatusLineCommand`、`tools_gate`/`user_input`、1.39 MB `model-metadata.json` + `modelmetadata.py`、Persistent 24h 时钟，精简云厂商预设至 5 项（`src/` 降至 **7,965 行**、21 个 `.py` 文件）
 - [x] `annotated` 精读注释分支完成：为 `kernel` 全部 21 个 `.py` 文件补充动机导向的中文深度注释（0 逻辑变更，AST & 非注释 Token 严格等价）
+- [x] 上游同步 SOP 落盘（`docs/fork/sync-workflow.md`、`scripts/verify-annotated.py`、`sync/kernel` 水位标签）
 - [ ] **下一步**：
   1. 基于 `kernel` 拉出 `exp/*` 分支开展具体的 Agent Harness 魔改与实验。

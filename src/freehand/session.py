@@ -20,7 +20,7 @@ from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
+from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -212,15 +212,6 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 def write_settings(data: dict[str, Any]) -> None:
     """Through a temporary file, so that an interrupted write leaves the old settings."""
     _atomic_write_json(settings_path(), data)
-
-
-def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
-    """The reasoning efforts offered for *model*."""
-    name = str(model if model is not None else config.get("model") or "")
-    levels = list(EFFORT_LEVELS)
-    if supports_persistent({**config, "model": name}):
-        return [*levels, "persistent"]
-    return levels
 
 
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:

@@ -77,7 +77,6 @@ NON_RETRYABLE_CODES = {
     "insufficient_quota", "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached",
     "invalid_api_key", "authentication_error", "permission_error", "invalid_request_error",
     "context_length_exceeded", "model_not_found", "content_policy_violation", "invalid_prompt",
-    "reasoning_deadline_exceeded",
 }
 
 
@@ -240,7 +239,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream": "stream responses as server-sent events",
         "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
                             "every turn of the session to the same prompt cache",
-        "reasoning_effort": "reasoning effort or persistent on supported Responses models",
+        "reasoning_effort": "reasoning effort: none | low | medium | high | xhigh | max",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
@@ -712,22 +711,6 @@ class SessionBusy(RuntimeError):
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
-def supports_persistent(cfg: dict[str, Any]) -> bool:
-    # The model name alone does not establish hosted clock support on a gateway.
-    api = _providers.Responses
-    return ((cfg.get("provider") or api.name) == api.name and cfg.get("model") in api.PERSISTENT_MODELS
-            and not cfg.get("gateway") and str(cfg.get("api_base") or api.api_base).rstrip("/") == api.api_base
-            and (cfg.get("auth") or "auto") in ("auto", "api_key"))
-
-
-def latest_deadline(items: list[dict[str, Any]]) -> dict[str, Any] | None:
-    return next((it for it in reversed(items) if it.get("type") == "reasoning_deadline" and it.get("deadline")), None)
-
-
-PERSISTENT_UNAVAILABLE = "Persistent requires a supported model and an OpenAI Responses API key."
-DEADLINE_EXPIRED = "The Persistent reasoning deadline expired."
-
-
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -1320,9 +1303,6 @@ class Agent:
         return f"{host} answered HTTP {status}: {detail}"
 
     def call_model(self) -> dict[str, Any]:
-        persistent = self.cfg.get("reasoning_effort") == "persistent"
-        if persistent and not supports_persistent(self.cfg):
-            raise ModelError(0, PERSISTENT_UNAVAILABLE)
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
         self._retry_waited = 0.0
@@ -1331,8 +1311,6 @@ class Agent:
             self._check_cancel()
             retry_after, status, detail = None, None, ""
             token, kind = self.credentials()
-            if persistent and kind != "api_key":
-                raise ModelError(0, PERSISTENT_UNAVAILABLE)
             self.meta["auth"] = kind
             try:
                 return self._send_request(token, kind)
@@ -1798,8 +1776,6 @@ class Agent:
         condition is reached."""
         # A session can move between an interactive interface and a headless script.
         self._interactive = interactive
-        persistent = self.cfg.get("reasoning_effort") == "persistent"
-        deadline = latest_deadline(self.items) if persistent and not interactive else None
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1812,8 +1788,6 @@ class Agent:
                 return "stopped_max_cost", reason
             self._check_cancel()
             self.load_transcript_if_edited()
-            if deadline and latest_deadline(self.items) != deadline:
-                return "error", "The edited transcript changed the Persistent deadline. Restore it to continue."
             # Older histories and offline edits may still refer to local files. Freeze them before the first send.
             frozen = _images.capture(self)
             if frozen is not self.items:
@@ -1841,11 +1815,6 @@ class Agent:
             try:
                 resp = self.call_model()
             except ModelError as exc:
-                if persistent and exc.code == "reasoning_deadline_exceeded":
-                    return "error", DEADLINE_EXPIRED
-                if (persistent and exc.status in (200, 400, 422)
-                        and re.search(r"persistent|clock|reasoning_deadline", exc.body, re.I)):
-                    return "error", "Persistent reasoning was rejected: " + self.failure_text(exc)
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
@@ -1905,9 +1874,7 @@ class Agent:
                 self.save_transcript()
                 self.save_meta()
                 return "stopped_refusal", refused
-            if persistent and (resp.get("incomplete_details") or {}).get("reason") == "reasoning_deadline_exceeded":
-                return "error", DEADLINE_EXPIRED
-            keep_reasoning = persistent or bool(self.cfg.get("keep_reasoning_items", True))
+            keep_reasoning = bool(self.cfg.get("keep_reasoning_items", True))
             new_items, calls, reply = self.provider.digest(resp, keep_reasoning)
             transformations = resp.get("input_transformations")
             if transformations:                           # reasoning/thinking blocks the API dropped (e.g. after edits)
@@ -1915,15 +1882,11 @@ class Agent:
             prune = None
             if isinstance(transformations, list) and transformations:
                 prune = getattr(self.provider, "prune_transformations", None)
-            if persistent:
-                deadline = latest_deadline(new_items) or deadline
-                if not deadline:
-                    return "error", "No Persistent deadline returned. Check whether this connection supports it."
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
-                kept_new = [item for item in new_items if persistent or item.get("role") == "user"]
+                kept_new = [item for item in new_items if item.get("role") == "user"]
                 self.items.extend(kept_new)
                 if prune is not None:  # The retry must honor input removals, but not drop what this response added.
                     prune(self.items, transformations, {

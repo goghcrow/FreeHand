@@ -299,11 +299,11 @@ def run_repl(session_dir: Path, cwd: Path, *, first: str | None = None,
             print(f"Switched model: {status_text(agent)}")
             return False, agent
         if cmd == "/effort":
-            offered = session.model_efforts(agent.cfg)
+            offered = session.EFFORT_LEVELS
             if not arg:
                 print(f"Current effort: {agent.cfg.get('reasoning_effort')} (available: {', '.join(offered)})")
                 return False, agent
-            if offered and arg not in offered:
+            if arg not in offered:
                 print(f"Choose one of: {', '.join(offered)}")
                 return False, agent
             agent.cfg["reasoning_effort"] = arg

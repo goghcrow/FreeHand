@@ -61,6 +61,6 @@ git diff kernel..main -- src/freehand/runtime/
 - [x] `docs/fork/` 文档落盘（`branches.md`、`module-map.md`、`kernel.md`）
 - [x] `kernel` 第一轮构建完成：无头 `-p` + `--json` + 极简行式 REPL，保留 `runtime/`、`mcp.py`、`hooks.py`
 - [x] `kernel` 第二轮内核瘦身完成：移除 `connections.py`、`session.py` 死代码、`runtime/compaction.py`，并将 `auth.py` 精简为纯 API Key 模式（总计 `src/` 降至 8,646 行）
+- [x] 全栈源码精读完成并沉淀至 `docs/fork/reading-notes.md`（覆盖 `runtime/` 核心 4 讲 + 外围壳层第 5 讲）
 - [ ] **下一步**：
-  1. 精读 `runtime/agent.py`（2,039 行）与 `runtime/providers.py`（1,895 行）核心机制；
-  2. 基于 `kernel` 拉出 `exp/*` 分支开展具体的 Agent Harness 学习与魔改实验。
+  1. 基于 `kernel` 拉出 `exp/*` 分支开展具体的 Agent Harness 魔改与实验。

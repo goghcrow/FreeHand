@@ -768,7 +768,6 @@ class Agent:
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
-        self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
@@ -791,15 +790,11 @@ class Agent:
         except Exception:  # noqa: BLE001
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
-        self.user_input: Any = None  # only interfaces that can collect answers install this tool
         self._interactive = True
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        specs = tool_specs(self.user, interactive=self._interactive)
-        if self._interactive and self.user_input is not None:
-            specs.append(self.user_input.spec)
-        return specs
+        return tool_specs(self.user, interactive=self._interactive)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -961,8 +956,6 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
-        if self._interactive and self.user_input is not None:
-            self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1491,9 +1484,6 @@ class Agent:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
-        gate = self.tools_gate
-        while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
-            self._check_cancel()
         cmd = str(args.get("command") or "")
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
@@ -1807,10 +1797,7 @@ class Agent:
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         # A session can move between an interactive interface and a headless script.
-        if self._interactive != interactive:
-            self._interactive = interactive
-            if self.user_input is not None:
-                self.load_prompt()
+        self._interactive = interactive
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         deadline = latest_deadline(self.items) if persistent and not interactive else None
         # Keep session-wide turn numbers while giving each run its own loop budget.
@@ -1979,9 +1966,6 @@ class Agent:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
-                        elif name == "request_user_input" and interactive and self.user_input is not None:
-                            result = self.user_input(args, self._check_cancel)
-                            self.journal("tool_result", tool=name, result=result)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:

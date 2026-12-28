@@ -225,7 +225,6 @@ def run_repl(session_dir: Path, cwd: Path, *, first: str | None = None,
 
     renderer = PlainRenderer(sys.stdout, stream_text=True)
     agent = _open_session(session_dir, cwd, renderer, overrides, resumed=resumed)
-    hooks.run_event("on_session_start", {"session": agent.h.name, "cwd": str(cwd)}, cwd=cwd)
     print(f"Freehand {__version__} (kernel) · {status_text(agent)} · session {agent.h.name}")
     print("Type a message, or /help for commands.")
 

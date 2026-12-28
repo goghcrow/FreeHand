@@ -172,15 +172,6 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_models(args: argparse.Namespace) -> int:
     from freehand import session
-    if getattr(args, "sync", False):
-        try:
-            count = session.sync_catalog(url=args.catalog_url or None)
-        except Exception as exc:  # noqa: BLE001
-            print(f"Could not sync model catalog: {exc}", file=sys.stderr)
-            return 1
-        print(f"Synced {count} model entries into {auth.home() / 'models.json'}." if count else
-              "Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.")
-        return 0
     settings, gw = session.load_settings(), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
     prov = providers.get(name)
@@ -737,10 +728,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="show credentials and default provider").set_defaults(func=cmd_status)
 
-    p = sub.add_parser("models", help="list models, or sync pricing/context windows")
+    p = sub.add_parser("models", help="list models from the active provider")
     p.add_argument("--provider", choices=list(providers.PROVIDERS), help="default: provider of new sessions")
-    p.add_argument("--sync", action="store_true", help="refresh models.json from the model catalog")
-    p.add_argument("--catalog-url", help="override the catalog JSON URL for --sync")
     p.set_defaults(func=cmd_models)
 
     p = sub.add_parser("sessions", help="list or delete sessions")

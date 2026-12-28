@@ -18,14 +18,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
-from freehand import modelmetadata, safepath
+from freehand import safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None}
-DEFAULT_CATALOG_URL = "https://models.dev/api.json"
+EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
@@ -214,61 +214,28 @@ def write_settings(data: dict[str, Any]) -> None:
     _atomic_write_json(settings_path(), data)
 
 
-def synced_efforts() -> dict[str, dict[str, str]]:
-    """The levels a catalog sync stored, validated once per version of the catalog."""
-    return models_cache().get("efforts", {})
-
-
-def model_efforts(config: dict[str, Any], model: str | None = None, *,
-                  synced: dict[str, dict[str, str]] | None = None) -> list[str]:
-    """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
-    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say).
-    *synced* is synced_efforts() read beforehand."""
+def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
+    """The reasoning efforts offered for *model*."""
     name = str(model if model is not None else config.get("model") or "")
-    cached = synced_efforts() if synced is None else synced
-    found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
-    levels = list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    levels = list(EFFORT_LEVELS)
     if supports_persistent({**config, "model": name}):
         return [*levels, "persistent"]
     return levels
 
 
-def fit_effort(effort: Any, efforts: list[str]) -> Any:
-    """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
-    if not efforts or effort in efforts:
-        return effort
-    levels = modelmetadata.LEVELS
-    at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
-    # A long-running mode is never a nearby level of fixed effort.
-    choices = [e for e in efforts if e not in ("none", "persistent")]
-    if not choices:
-        return "none" if "none" in efforts else effort
-    return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
-
-
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
-    """Only explicitly configured per-model options override connection defaults. An effort the model does not take
-    becomes the nearest one it does."""
+    """Only explicitly configured per-model options override provider defaults."""
     options = config.get("model_options") or {}
     if not options:
         window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or context_window(model)}
-    else:
-        defaults = config.get("model_defaults") or {}
-        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
-                                                "request_extra", "service_tier")}
-        changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
-        changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-        if not changed.get("context_window"):
-            changed["context_window"] = context_window(model)
-    effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
-    # A deliberate model switch can refit the effort. Reopening the same configuration must not
-    # silently downgrade Persistent if the connection no longer supports it.
-    if effort == "persistent" and model == config.get("model"):
-        return changed
-    fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
-    if fitted != effort:
-        changed["reasoning_effort"] = fitted
+        return {"context_window": window or context_window(model)}
+    defaults = config.get("model_defaults") or {}
+    changed: dict[str, Any] = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
+                                                            "request_extra", "service_tier")}
+    changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
+    changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
+    if not changed.get("context_window"):
+        changed["context_window"] = context_window(model)
     return changed
 
 
@@ -412,10 +379,7 @@ _models_lock = threading.Lock()
 
 @lru_cache(maxsize=1)
 def _models_at(path: Path, stamp: tuple[int, ...]) -> dict[str, Any]:
-    data = _read_models(path)
-    if "efforts" in data:
-        data["efforts"] = modelmetadata.clean_efforts(data["efforts"])
-    return data
+    return _read_models(path)
 
 
 def models_cache() -> dict[str, Any]:
@@ -454,98 +418,17 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             merged = {**prev, **{k: m.get(k) for k in ("display_name", "context_window", "visibility",
                                                        "input_modalities") if m.get(k) is not None}}
             known[m["slug"]] = merged
-        cache = {"fetched": time.time(), "models": known}
-        for key in ("efforts", "catalog_synced", "catalog_tried"):   # of the catalog, not of a service's list
-            if previous.get(key):
-                cache[key] = previous[key]
-        _atomic_write_json(auth.home() / "models.json", cache)
+        _atomic_write_json(auth.home() / "models.json", {"fetched": time.time(), "models": known})
     return models
-
-
-def _catalog_price(cost: Any, tiers: bool = True) -> dict[str, Any] | None:
-    if not (isinstance(cost, dict) and isinstance(cost.get("input"), (int, float))
-            and isinstance(cost.get("output"), (int, float))):
-        return None
-    inp = float(cost["input"]) / 1e6
-    read, write = cost.get("cache_read"), cost.get("cache_write")
-    price: dict[str, Any] = {"input": inp, "cached_input": float(read) / 1e6 if isinstance(read, (int, float)) else 0.0,
-                             "cache_write": float(write) / 1e6 if isinstance(write, (int, float)) else inp,
-                             "output": float(cost["output"]) / 1e6}
-    # A request over a context size is billed at another rate throughout, as the built-in table has it ("long").
-    steps = [t for t in cost.get("tiers") or [] if isinstance(t, dict) and isinstance(t.get("tier"), dict)
-             and t["tier"].get("type") == "context" and isinstance(t["tier"].get("size"), int)]
-    long = _catalog_price(steps[0], tiers=False) if tiers and len(steps) == 1 else None
-    if long:
-        price.update(long=long, long_above=steps[0]["tier"]["size"])
-    return price
-
-
-def catalog_prices(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """One price for each model name in the catalog. Hundreds of providers list the same name, resellers at prices
-    of their own, so the last one read is not the answer: the maker's own listing is (the provider that the entry's
-    `canonical_model_id` names), and where the maker lists no such name, the price most providers ask."""
-    offers: dict[str, list[tuple[bool, str]]] = {}
-    for pid, prov in raw.items():
-        models = prov.get("models") if isinstance(prov, dict) else None
-        for slug, info in (models.items() if isinstance(models, dict) else ()):
-            price = _catalog_price(info.get("cost")) if isinstance(info, dict) else None
-            if not price:
-                continue
-            maker = str(info.get("canonical_model_id") or "").partition("/")[0] == str(pid)
-            for key in dict.fromkeys((str(slug), str(slug).rsplit("/", 1)[-1])):
-                offers.setdefault(key, []).append((maker, json.dumps(price, sort_keys=True)))
-    prices = {}
-    for key, found in offers.items():
-        asked = [price for maker, price in found if maker] or [price for _, price in found]
-        prices[key] = json.loads(max(dict.fromkeys(asked), key=asked.count))   # the first of those asked most
-    return prices
-
-
-def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
-    """Sync model context windows and per-token pricing from an external JSON catalog (default: models.dev/api.json)
-    into models.json, including output limits and capabilities. Returns the number of updated model entries;
-    returns 0 if catalog sync is disabled."""
-    settings = load_settings()
-    target = url if url is not None else settings.get("model_catalog_url", DEFAULT_CATALOG_URL)
-    if not target:
-        return 0
-    raw = auth.get_json(str(target), timeout=timeout)
-    if not isinstance(raw, dict):
-        return 0
-    updates: dict[str, dict[str, Any]] = modelmetadata.build(raw)
-    efforts = modelmetadata.build_efforts(raw)
-    for prov in raw.values():
-        models = prov.get("models") if isinstance(prov, dict) else None
-        if not isinstance(models, dict):
-            continue
-        for slug, info in models.items():
-            if isinstance(info, dict) and info.get("name"):
-                for key in dict.fromkeys((str(slug), str(slug).rsplit("/", 1)[-1])):
-                    updates.setdefault(key, {})["display_name"] = str(info["name"])
-    for key, price in catalog_prices(raw).items():
-        updates.setdefault(key, {})["pricing"] = price
-    if not updates:
-        return 0
-    with _settings_lock():
-        cache = _read_models(auth.home() / "models.json")
-        known = cache.get("models") if isinstance(cache.get("models"), dict) else {}
-        for slug, entry in updates.items():
-            prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
-            known[slug] = {**prev, **entry}
-        # "fetched" is when a service last listed its models: the catalog does not stand in for that list.
-        kept = {"fetched": cache["fetched"]} if cache.get("fetched") else {}
-        _atomic_write_json(auth.home() / "models.json", {**kept, "catalog_synced": time.time(), "models": known,
-                                                          "efforts": efforts or cache.get("efforts") or {}})
-    return len(updates)
 
 
 def context_window(model: str, *, cache: dict[str, Any] | None = None) -> int | None:
     known = (models_cache().get("models") or {}) if cache is None else cache
-    cached = modelmetadata.clean(known.get(model))
+    entry = known.get(model)
+    cached = entry.get("context_window") if isinstance(entry, dict) else None
+    cached = cached if type(cached) is int and 0 < cached <= 100_000_000 else None
     bm = base_model(model)
-    return (cached.get("context_window") or CONTEXT_WINDOWS.get(model)
-            or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
-            or modelmetadata.lookup(model).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
+    return cached or CONTEXT_WINDOWS.get(model) or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -584,8 +467,6 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config.update(overrides or {})
     if "context_window" not in config:              # setdefault would read the model catalogue to offer a value
         config["context_window"] = context_window(str(config["model"])) if config.get("model") else None
-    if config.get("reasoning_effort") != "persistent":
-        config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config

@@ -617,12 +617,16 @@ def image_size(payload: str) -> dict[str, int]:
     return out
 
 
-# 将任意协议格式的 transcript 拍平为语义 token 序列，用于精准比对两次编辑到底改了什么：
-# - ("t", text)：纯文本内容（把 `"content": "hi"` 与 `"content": [{"type": "input_text", "text": "hi"}]`
-#   规范成完全相同的 token，避免模型往旧 user 消息里加图时顺手把字符串 content 改写成列表被误判成改了原文）；
-# - ("i", payload)：图片载荷；
-# - ("u", json)：user 消息外壳元数据（允许“纯看图编辑”新增一条包裹图片的 user 消息壳）；
-# - ("o", json)：其他消息/工具调用/字段（任何增删改都会让 `viewed_images` 判定为“非纯看图编辑”）。
+# 将三大原生协议（OpenAI Responses / Anthropic Messages / OpenAI Chat Completions）的嵌套 transcript
+# 拍平为只有 4 种标签的线性语义 token 流，专供下游两个函数消费：
+#   1. viewed_images(before, after)：判断一次编辑是不是“纯看图”（只增/换了图，最多加 user 外壳和 <=400 字短标签）；
+#   2. _image_message(item)：判断尾部新增项是不是纯图文 user 消息，决定能否走 append_view 保住 Prompt Cache。
+#
+# 4 种 token 标签及其在 viewed_images 中的放行规则：
+# - ("i", payload)：去壳后的纯图片载荷（对比前统一剔除，因此顺手删旧截图换新截图仍算纯看图）；
+# - ("t", text)   ：纯文本内容（允许少量新增，累计 <= VIEW_LABEL_CHARS=400 字作为图片说明）；
+# - ("u", json)   ：user 消息外壳元数据，不含 content（允许新增外壳来装新图，但不可删改旧外壳）；
+# - ("o", json)   ：其他一切结构（assistant/developer/tool/reasoning 等，严格禁止任何增删改）。
 def _edit_tokens(value: Any, out: list[tuple[str, str]]) -> None:
     """A transcript flattened for comparing two versions of it: ("t", text), ("i", image data), ("u", a user
     message's own fields) and ("o", anything else's own fields). A string content and a list of one text block are
@@ -633,10 +637,55 @@ def _edit_tokens(value: Any, out: list[tuple[str, str]]) -> None:
         for v in value:
             _edit_tokens(v, out)
     elif isinstance(value, dict):
+        # ---- 分支 1：图片块 —— 抹平三大协议各自的图片嵌套结构，且命中后不再递归 ----
+        # IMAGE_TYPES = ("input_image", "image", "image_url") 一一对应：
+        #   - OpenAI Responses : {"type": "input_image", "image_url": "data:image/png;base64,AAA", "detail": "auto"}
+        #                        -> ("i", "data:image/png;base64,AAA")
+        #   - Anthropic Messages: {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}
+        #                        -> ("i", "AAA")
+        #   - OpenAI Chat      : {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+        #                        -> ("i", "data:image/png;base64,AAA")
+        # 这样既剥离了 detail/media_type 等无关字段，又防止内部 source 子字典被误拆成 "o" token。
         if value.get("type") in IMAGE_TYPES:
             out.append(("i", image_payload(value)))
+        # ---- 分支 2：文本块 —— 解决“往旧消息插图时把字符串 content 升格为列表”导致的假 diff ----
+        # TEXT_TYPES = (None, "text", "input_text", "output_text") 覆盖三大协议：
+        #   Responses 用 input_text/output_text；Anthropic & OpenAI Chat 用 text；简写 {"text": "..."} 为 None。
+        # 示例（Anthropic / OpenAI Chat 往旧 user 消息里塞截图）：
+        #   编辑前：{"role": "user", "content": "帮我看看登录页样式"}
+        #           -> [("u", '{"role": "user"}'), ("t", "帮我看看登录页样式")]
+        #   编辑后：{"role": "user", "content": [
+        #             {"type": "text", "text": "帮我看看登录页样式"},
+        #             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}
+        #           ]}
+        #           -> [("u", '{"role": "user"}'), ("t", "帮我看看登录页样式"), ("i", "AAA")]
+        # 剔除 ("i", ...) 后前后序列完全一致；同时也自动忽略 cache_control/annotations 等无害元数据。
+        # 附加 `"content" not in value` 作为防御条件：若某个容器壳恰好也有 text 字段，避免吃掉其 content 子树。
         elif value.get("type") in TEXT_TYPES and isinstance(value.get("text"), str) and "content" not in value:
             out.append(("t", value["text"]))
+        # ---- 分支 3：消息外壳与其余结构 —— 剥离 content 单独递归，并用 "u" / "o" 区分普通 user 壳与其他对象 ----
+        # 1) 为什么判断 `own.get("role") == "user" and own.get("type") in (None, "message")`？
+        #    因为三大协议的 user 消息外壳不同：
+        #      - Anthropic / OpenAI Chat：{"role": "user", "content": ...}                  -> type 为 None
+        #      - OpenAI Responses       ：{"type": "message", "role": "user", "content": ...} -> type 为 "message"
+        #    示例（模型在末尾新增一条 Responses 看图消息）：
+        #      {"type": "message", "role": "user", "content": [
+        #        {"type": "input_text", "text": "[screenshot of login page]"},
+        #        {"type": "input_image", "image_url": "data:image/png;base64,AAA"}
+        #      ]}
+        #      拍平得：("u", '{"role": "user", "type": "message"}'), ("t", "[screenshot...]"), ("i", "...AAA")
+        #      -> "u" 放行、短文本 "t" 放行、图片 "i" 记为新增；而 assistant/developer/function_call/reasoning
+        #      全都会标成 "o"，只要有改动就被 viewed_images 一票否决。
+        # 2) 剥离 content 单独递归的联动效果：
+        #    - 无 content 的对象（function_call / function_call_output / reasoning / tool_use）：整对象打包成 "o"，
+        #      _edit_tokens(None, out) 空返回，任何参数或思考改动都会被 100% 捕获；
+        #    - Anthropic 的 tool_result 包在 role="user" 消息的 content 里：
+        #        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [<image>]}]}
+        #      外层产 "u"，内层 tool_result 落入本分支产 "o" 并继续递归其 content：
+        #        a) 若只是往已有 tool_result 里加图，"o" 外壳不变，viewed_images 仍能正确识别为纯看图；
+        #        b) _image_message 只检查 item["content"] 且要求全为 "i"/"t"，见到内层 "o" 立刻返回 False，
+        #           防止把带图的 tool_result 误当成普通看图消息去走 append_view 重排顺序。
+        # 3) `sort_keys=True`：模型用 Python/jq 重写 transcript.json 时常打乱 dict 键序，排序保证规范唯一，防假 diff。
         else:
             own = {k: v for k, v in value.items() if k != "content"}
             out.append(("u" if own.get("role") == "user" and own.get("type") in (None, "message") else "o",
@@ -658,10 +707,26 @@ def _image_message(item: dict[str, Any]) -> bool:
     return any(k == "i" for k, _ in parts) and all(k in ("i", "t") for k, _ in parts)
 
 
-# 识别一次 transcript 编辑是否属于“仅看图（view image）”操作：
-# 算法：先提取所有新增图片（排除旧历史已有的图），再把前后 token 序列都剔除图片项（因此顺手删掉旧截图换新图也算看图），
-# 检查旧序列 `a` 是否是新序列 `b` 的保序子序列，且 `b` 中多出来的 token 只能是 user 外壳 `"u"` 或总长不超过
-# `VIEW_LABEL_CHARS` 的短说明文本 `"t"`。若命中，返回新增图片尺寸列表，让 UI/journal 展示为“查看图片”而非普通上下文裁剪。
+# 识别一次 transcript 编辑是否属于“仅看图（view image）”操作，供 UI/journal 决定展示为
+# “模型查看了图片（附宽高/KB）”还是“模型改写了上下文”。
+#
+# 判定条件（同时满足才返回新增图片尺寸列表，否则返回 None）：
+#   1. 至少新增了 1 张旧历史里没出现过的新图片（允许顺手删掉旧截图换新截图）；
+#   2. 剥掉所有图片后，旧 token 序列 `a` 必须是新 token 序列 `b` 的**保序子序列**（旧历史一字未删、顺序未乱）；
+#   3. `b` 相对 `a` 多出来的非图片 token，只允许是 `"u"`（新包一层 user 外壳）和累计 <= 400 字的 `"t"`（图片说明）。
+#
+# 常见场景推演（假设剥离图片后 a = [("u", U1), ("t", "看下页面"), ("o", A1)]）：
+#   - [通过] 末尾新增看图消息 + 短标签：
+#       b = [("u", U1), ("t", "看下页面"), ("o", A1), ("u", U2), ("t", "[login.png]")]
+#       指针 i 依次匹配完 a[0..2]（i==3==len(a)），多出的 U2("u") 放行、"[login.png]" 计入 label=11 <= 400 -> 通过！
+#   - [通过] 删掉旧截图 img1 并换成新截图 img2：
+#       had={img1}, added=[img2] 非空；随后双方都剔除 "i"，剩余非图片序列完全一致 -> 通过！
+#   - [拒绝] 删掉一条旧消息或修改了旧文本：
+#       被删/被改的旧 token 卡在 a[i] 永远匹配不到，循环结束时 i < len(a) -> 返回 None。
+#   - [拒绝] 新增或修改了 assistant/tool/reasoning 等结构：
+#       这些 token 标签是 "o"，命中 `elif t[0] != "u"` 立刻一票否决 -> 返回 None。
+#   - [拒绝] 借看图之名在图片旁塞入超过 400 字长文本：
+#       label > VIEW_LABEL_CHARS -> 返回 None。
 def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] | None:
     """When an edit only puts images into the transcript, the way the prompt tells the model to view one, the new
     images' sizes; None when it changed anything else. Short labels beside the images, a user message holding them,
@@ -670,19 +735,24 @@ def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] |
     b: list[tuple[str, str]] = []
     _edit_tokens(before, a)
     _edit_tokens(after, b)
+    # 步骤 1：找出“真正新增”的图片（剔除编辑前已存在的旧图）。
+    # 若只是删掉旧图、或只改文本没加新图、或重复引用旧图，added 为空，不属于看新图。
     had = {d for k, d in a if k == "i"}
     added = [d for k, d in b if k == "i" and d not in had]
     if not added:
         return None
+    # 步骤 2：双方都剥离所有图片 token（因此顺手移除旧截图来给新截图腾空间，不会破坏下面的子序列匹配）。
     a, b = [t for t in a if t[0] != "i"], [t for t in b if t[0] != "i"]
+    # 步骤 3：贪心双指针检查“a 是否是 b 的保序子序列”，同时限制 b 中插进来的多余项只能是 "u" 或短文本 "t"。
     i, label = 0, 0
     for t in b:
-        if i < len(a) and t == a[i]:
+        if i < len(a) and t == a[i]:      # 精准命中当前期待的旧 token，推进指针
             i += 1
-        elif t[0] == "t":
+        elif t[0] == "t":                 # 多出来的文本：累加字数（稍后校验是否 <= 400）
             label += len(t[1])
-        elif t[0] != "u":
+        elif t[0] != "u":                 # 多出来的既不是文本也不是 user 外壳（即 "o"），立即判为非纯看图
             return None
+    # i < len(a) 说明有旧 token 被删除、篡改或重排；label 超限说明夹带了大段非标签文本。
     if i < len(a) or label > VIEW_LABEL_CHARS:
         return None
     return [image_size(d) for d in added]
@@ -1054,9 +1124,16 @@ class Agent:
         with self._cancel_lock:
             self._cancel.clear()
 
-    # 注册/注销当前活跃网络连接的强制中断回调：
-    # 锁内写 `self._abort` 并立即读取 `_cancel`；如果注册瞬间另一线程已触发 `cancel()`，
-    # 锁外立刻补调 `fn()`，彻底封堵“cancel 抢先执行 -> 随后才注册新 socket 导致永久挂死”的时间窗口。
+    # 注册/注销当前活跃网络连接的强制中断回调（与 cancel()、tool_bash 注册 _proc 共用一套“双边兜底”协议）：
+    # 为什么必须同时在锁内“写句柄 + 读 _cancel”，再在锁外补调 fn()？看一个经典漏杀竞态时间线：
+    #   假设没有锁内复查：
+    #     t1 [工作线程]: 准备发起 HTTP/WS 请求，刚创建好 _SocketTracker，还没来得及写 self._abort
+    #     t2 [UI 线程] : 用户按 Esc 调 cancel() -> 置位 _cancel，看到 self._abort is None，什么也没关就返回了
+    #     t3 [工作线程]: 写 self._abort = tracker.abort，随后阻塞在 TCP 建连/TLS 握手/读响应头，永久卡死！
+    #   引入 _cancel_lock 后的双边兜底（工作线程与 UI 线程必有一方看见对方）：
+    #     - 情况 A（UI 线程先拿锁）：UI 置位 _cancel -> 工作线程随后进锁看到 cancelled=True -> 锁外立刻补调 fn() 断网；
+    #     - 情况 B（工作线程先拿锁）：工作线程写好 _abort -> UI 随后进锁拍到非空 abort 快照 -> 锁外立刻调 abort() 断网。
+    #   tool_bash() 注册 self._proc 时也采用一模一样的对称写法（锁内写 _proc + 读 _cancel，锁外补 kill_tree）。
     def _set_abort(self, fn: Callable[[], None] | None) -> None:
         with self._cancel_lock:
             self._abort = fn
@@ -1067,11 +1144,16 @@ class Agent:
             except Exception:  # noqa: BLE001
                 pass
 
-    # 跨线程立即终止当前回合（供 UI 按 Esc/Stop 或信号处理器调用）：
-    # 锁策略：只在 `_cancel_lock` 内置位事件并拍下 `proc / resp / abort` 快照，随后在锁外执行实际杀进程与断网，
-    # 防止持锁调系统调用/回调造成死锁或阻塞工作线程清理句柄。
-    # 断网降级路径：优先调用覆盖建连/握手期的 `abort()`；若不存在则从 urllib/http.client 内部挖出底层 raw socket
-    # 调用 `shutdown(SHUT_RDWR)` 强行唤醒阻塞中的 `read()`（单纯 `resp.close()` 在 Python 中经常无法打断另一线程的阻塞读）。
+    # 跨线程立即终止当前回合（由 UI 线程按 Esc/Stop 或信号处理器调用，与工作线程并发执行）：
+    # 1) 为什么“锁内只拍快照、锁外才执行杀进程/断网”？
+    #    kill_tree() / abort() 涉及系统调用和 _SocketTracker 内部锁；如果拿着 _cancel_lock 调它们，
+    #    既可能和工作线程在 finally 里调 _set_abort(None)/清空 _proc 互相等待，也可能触发锁顺序死锁。
+    # 2) 为什么断网有三级路径（abort() -> raw._sock shutdown -> resp.close()）？
+    #    - 优先 `abort()`：由 providers._SocketTracker 在建连前就挂上，连 TCP 握手/TLS 阻塞都能瞬间打断；
+    #    - 其次 `resp.fp.raw._sock` + `shutdown(SHUT_RDWR)`：在 Python 中，对另一线程正在阻塞 read() 的
+    #      urllib 响应直接调 `resp.close()` 往往只是递减引用计数、无法唤醒内核里的阻塞读；
+    #      必须对底层 socket 调 shutdown(SHUT_RDWR) 强制让阻塞读立刻抛错返回；
+    #    - 最后兜底 `resp.close()`：兼容测试里的 mock 响应对象（没有 fp.raw._sock 属性）。
     def cancel(self) -> None:
         """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
         with self._cancel_lock:
@@ -1107,10 +1189,22 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
-    # 交互式向运行中的会话追加排队消息：
-    # 关键保序不变式（防图片超车）：live steering 通道只支持纯文本；如果收件箱里已有带图片的待发消息
-    # （`any(parts for _, parts in self._inbox)`），后续即使来了纯文本也绝不能走 `_steer` 抢跑，
-    # 必须乖乖排在图片消息后面等下一次完整发包，否则模型会先看到“上面这张图你看下”之后的追问却还没见到图！
+    # 交互式向运行中的会话追加排队消息（UI 线程调用，与工作线程的 send_ws / run_turn 并发）：
+    # 核心设计：两套投递通道 + “双写不丢” + “防图片超车”保序不变式！
+    #   - 通道 1（常规 _inbox）：任何消息（纯文本或带图）都先无条件进 `_inbox`，等下一次模型调用统一发出。
+    #   - 通道 2（实时 _steer）：当 OpenAI WebSocket 流正在跑时，`send_ws` 挂载 `self._steer`，支持中途插话。
+    # 1) 为什么走了 `_steer` 还要先 append 进 `_inbox`（“先留底，后确认核销”）？
+    #    因为 `steer(text)` 只是“尝试”发给服务端——此时当前响应可能刚好结束、或以 `function_call` 结尾
+    #    （`send_ws` 见响应含工具调用会主动结束本轮 WS 先去执行本地工具），或 WebSocket 半途断线重连。
+    #    只有等 `send_ws` 真正收到下一段续接响应的 `response.created`，才会把确实被吃掉的文本放进
+    #    `resp["_steered"]`，再由 `self.steered()` 从 `_inbox` 精准核销；没被吃掉的自动留在 `_inbox` 里，
+    #    下一轮照常发出，做到不丢也不重！
+    # 2) 为什么用 `not any(parts for _, parts in self._inbox)` 严防“文本超车图片”？
+    #    示例：用户先发 M1 = ("看看这张报错截图", [img1])，live steering 不支持图片，M1 留在 _inbox 等下一轮；
+    #    1 秒后用户补发纯文本 M2 = ("重点看第二行红字", [])。如果只看 M2 自己没图就放它走 `_steer`，
+    #    模型会先收到“重点看第二行红字”却根本还没看见图！检查整个 `_inbox` 无图才允许走 `_steer`，严格保序。
+    # 3) 为什么在 `_inbox_lock` 锁外才调 `steer(text)`？
+    #    `steer()` 内部会拿 `send_ws` 的局部锁并做网络 `ws.send_json()`，锁外调用避免网络 IO 拖住收件箱锁。
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         with self._inbox_lock:
@@ -1120,8 +1214,11 @@ class Agent:
         if steer is not None:
             steer(text)
 
-    # 当 WebSocket 流中途实际消费了实时 steer 消息后，由 run_turn() 调用：
-    # 把已被服务端吃掉的纯文本从 `_inbox` 中摘除（避免下一轮重复发送），并补记 journal 与 UI "delivered" 事件。
+    # 实时 Steering 的“核销”步骤（由 run_turn 在收到 resp["_steered"] 后调用）：
+    # 与 queue_message() 的“先入 _inbox 留底”配对：
+    #   - 服务端真正消费并注入续接响应的消息，在此按 `(text, [])` 精确从 `_inbox` 摘除（只摘纯文本项，
+    #     绝不会误删恰好同文但带图片的消息），防止下一轮 `take_pending()` 重复发给模型；
+    #   - 服务端没来得及消费的消息不会出现在 `texts` 中，自然留在 `_inbox` 里等下一轮正常发送。
     def steered(self, texts: list[str]) -> None:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
         with self._inbox_lock:
@@ -1135,9 +1232,11 @@ class Agent:
     def unqueue(self, text: str) -> bool:
         return self.withdraw_pending(text) is not None
 
-    # 撤回最近一条匹配的排队消息（如用户在 UI 按退格/编辑待发队列）：
-    # 从队尾倒序查找最新匹配项；若 live `_steer` 正在运行且该消息是纯文本，说明它可能已经发上 WebSocket 线路，
-    # 此时保守返回 None 拒绝撤回，避免 UI 以为撤回成功但服务端其实已经收到的脑裂。
+    # 撤回最近一条匹配的排队消息（如用户在 UI 按退格编辑刚排队的待发消息）：
+    # 示例（为什么纯文本在 `_steer is not None` 时宁可拒绝撤回）：
+    #   假设用户在 WebSocket 生成中途发了纯文本 "改用方案 B"，queue_message() 已把它推给 `steer()` 发上网线。
+    #   此时若允许 UI 强行把它从 `_inbox` 删掉，UI 会以为撤回成功，但 200ms 后服务端却按 "改用方案 B" 续写了回复，
+    #   造成 UI 与模型上下文脑裂！而带图片的消息一定没走 `_steer`，即使 `_steer` 活跃也仍可安全撤回。
     def withdraw_pending(self, text: str) -> list[dict[str, Any]] | None:
         """Take back the latest matching message. An empty list means text only, None means not withdrawn."""
         with self._inbox_lock:
@@ -1350,30 +1449,19 @@ class Agent:
         if good and not self.edited_pending:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
 
-    # 检测并采纳外部（模型在 bash 中或人类在编辑器中）对 transcript.json 的修改。
-    # 调用时机有三个：`when="between turns"`（回合间手工编辑）、`when="before the call"`（每轮发包前）、
-    # `when="mid-turn"`（本轮 bash 工具刚跑完后，常见于模型自己执行脚本裁剪上下文或贴图看截图）。
+    # 检测并采纳外部（模型在 bash 中或人类在编辑器中）对 transcript.json 的热修改。
+    # 三个调用时机：
+    #   - when="between turns"  ：回合间人类用编辑器或 `/context` 改了文件（此时 tail 通常为空）；
+    #   - when="before the call"：每轮发包前兜底检查；
+    #   - when="mid-turn"       ：本轮 bash 工具刚执行完（最复杂！模型常在这里裁剪旧历史或贴截图）。
     #
-    # 核心机制详解：
-    # 1. 快速跳过：先比对 `sha(raw) == self.transcript_sha`，未改动直接 O(1) 返回；
-    # 2. 切分本轮增量尾巴 `tail = self.items[self.saved_len:]`：
-    #    `mid-turn` 时，磁盘上的 transcript.json 仍是上一轮落盘的旧快照（共 `saved_len` 项），而内存 `self.items`
-    #    末尾已经追加了本轮刚产出的 assistant 思考、tool_call 与 tool_result（即 `tail`）。
-    #    模型在 bash 里改写 transcript.json 时并不包含这些尚未落盘的 `tail`，所以必须把 `tail` 保留下来拼回去！
-    # 3. JSON 损坏容错：若改坏了 JSON，不崩也不抛，保留内存旧历史并通知模型；同时**更新 `transcript_sha = sha(raw)`**，
-    #    防止同一份坏文件在后续每一轮都被反复报警刷屏（直到模型再次改盘才会重新触发加载）；
-    # 4. `append_view` 前缀缓存保护（极其精巧的优化）：
-    #    当 `when == "mid-turn"` 且新文件完整保留了旧前缀 `items[:before] == old`、仅在末尾追加了若干纯图片 user 消息
-    #    （`_image_message`）时，说明模型是在通过 bash 往 transcript 末尾贴图来看截图。
-    #    如果按普通编辑走 `items + tail`，会把新增图片插到本轮已生成推理/工具调用 `tail` 的**前面**，直接打断
-    #    Prompt Cache 前缀且破坏 reasoning/tool_call 时序！改走 `self.items + extra` 把图片放到 `tail` 之后，
-    #    既让模型在下一轮立刻看见图，又完整保住已缓存的对话前缀！此时也不移动 `saved_len`/`saved_bytes`；
-    # 5. 二次编辑与回滚尾巴保护：
-    #    - 仅当 `not self.edited_pending`（首次挂起编辑）时记录 `self._edit_tail = tail`，避免未验收前连续两次编辑
-    #      把原始待恢复尾巴覆盖丢掉；
-    #    - 非 `append_view` 场景下立即把 `saved_len`/`saved_bytes` 推进为本次新文件长度，这样如果在下次 save_transcript
-    #      之前又发生第二次编辑，新切出来的 `tail` 只包含两次编辑之间的增量，不会重复拼接；
-    # 6. 审计与估算：写 `trace.edit`（留在会话目录外）、估算编辑后 token 数更新 `context_est`、写 journal/observe。
+    # 先用一张“mid-turn 内存 vs 磁盘快照图”理解下面所有变量（old / tail / items / extra）：
+    #   上一轮落盘时（saved_len = 3）：
+    #     磁盘 transcript.json = [U1, A1, T1]                <-- 即 old = self.items[:3]
+    #   本轮模型回复并跑完 bash 后（尚未 save_transcript）：
+    #     内存 self.items      = [U1, A1, T1, | A2, C2, R2]  <-- 竖线右边即本轮未落盘增量 tail = [A2, C2, R2]
+    #   模型在刚才的 bash 里直接改写了磁盘 transcript.json（模型看不到内存里的 A2/C2/R2），得到新列表 items。
+    #   本函数核心职责：把“磁盘上的新编辑 items”与“内存里本轮的新产出 tail”安全合并，同时留好 API 拒收时的回滚底牌。
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json and keep the current turn's unsaved output. An append-only image edit
         follows that output so it preserves the conversation prefix of reasoning already generated."""
@@ -1382,9 +1470,14 @@ class Agent:
             raw = p.read_bytes()
         except FileNotFoundError:
             return
+        # 1) O(1) 哈希快检：磁盘内容与上次读写时完全一致，说明无人编辑，直接跳过。
         if sha(raw) == self.transcript_sha:
             return
+        # 切出本轮尚未落盘的内存尾巴（如上例中的 [A2, C2, R2]；between turns 时通常为 []）。
         tail = self.items[self.saved_len:]
+        # 2) JSON 损坏容错：若改坏了语法/结构，不崩溃，继续沿用内存里的旧历史并通知模型。
+        #    注意一定要把 transcript_sha 更新为这份坏文件的 sha(raw)：否则后续每一轮都会再次命中
+        #    `sha(raw) != self.transcript_sha`，对同一份坏文件反复刷屏报错，直到磁盘再次被改动才重试。
         try:
             items = self._transcript_items(raw)
         except Exception as exc:  # noqa: BLE001
@@ -1393,22 +1486,50 @@ class Agent:
             return
         before, bytes_before = self.saved_len, self.saved_bytes
         old = self.items[:before]
+        # 回合间人类编辑默认不当作“模型看图”，直接记为普通编辑；mid-turn / before the call 才走 viewed_images 识别。
         viewed = viewed_images(old, items) if when != "between turns" else None
+        # 3) 判定是否命中 `append_view`（mid-turn 纯尾部贴图的 Prompt Cache 保护优化）：
+        #    条件：mid-turn + 完整保留旧前缀 `items[:before] == old` + 末尾多出的 `extra` 非空且全为纯图文 user 消息。
+        #    对照两种合并路径（承接上面的例子：old=[U1,A1,T1], tail=[A2,C2,R2]）：
+        #      - 场景 A（普通裁剪，模型删掉了 T1）：
+        #          磁盘 items = [U1, A1] -> append_view = False
+        #          合并结果 items + tail = [U1, A1, A2, C2, R2]（既采纳裁剪，又保住本轮刚跑完的 A2/C2/R2）。
+        #      - 场景 B（模型在 bash 截了图并追加到磁盘文件末尾）：
+        #          磁盘 items = [U1, A1, T1, U_img]，extra = [U_img] -> append_view = True！
+        #          * 如果错误地走 items + tail -> [U1, A1, T1, U_img, A2, C2, R2]：
+        #            U_img 硬插在 T1 和 A2 中间，既立刻击穿 [U1..R2] 的 Prompt Cache 前缀，
+        #            又造成因果倒置（截图出现在“执行截屏的 bash 命令 C2”之前）！
+        #          * 改走 self.items + extra  -> [U1, A1, T1, A2, C2, R2, U_img]：
+        #            既 100% 保住已生成前缀的 Prompt Cache，又让截图自然排在截屏结果 R2 之后！
         extra = items[before:]
         append_view = (when == "mid-turn" and bool(extra) and items[:before] == old
                        and all(_image_message(item) for item in extra))
         self.trace.edit(self.meta["turn"], when, old, items)
+        # 4) 记录回滚尾巴 `_edit_tail`（仅在“首次进入挂起编辑”时记录，绝不覆盖！）：
+        #    示例：首次编辑把历史改坏了，记下原始 `_edit_tail = [A2, C2, R2]` 并置 `edited_pending = True`；
+        #    若在发给 API 验收之前又发生了第二次编辑（此时 tail 可能已为空），若覆盖 `_edit_tail` 就会把
+        #    原始待保底的 [A2, C2, R2] 冲掉，一旦 API 拒收，回滚 `last_good + _edit_tail` 就会丢消息。
         if not self.edited_pending:
             self._edit_tail = tail
         self.items = self.items + extra if append_view else items + tail
         self.transcript_sha = sha(raw)
+        # 5) 维护 `saved_len` 边界（同样按是否 append_view 分叉）：
+        #    - 非 append_view：self.items = items(2项) + tail(3项)，把 saved_len 更新为 len(items)=2（磁盘现状）。
+        #      这样若在下次 save_transcript() 前又发生第二次编辑，`self.items[2:]` 切出来的仍是那 3 项 tail，
+        #      不会把旧内容误算进 tail 导致重复拼接。
+        #    - append_view：此时磁盘是 [U1,A1,T1,U_img](4项)，内存是 [U1,A1,T1,A2,C2,R2,U_img](7项)，前缀已错位；
+        #      若把 saved_len 改成 4，就会错把 A2 当作已落盘旧前缀！保持 saved_len=3 不动，等 run_turn
+        #      几行后调用 save_transcript() 统一落盘重新对齐即可。
         if not append_view:
             # What the file now holds, so that a second edit before the next save takes only the items added after it.
             self.saved_len, self.saved_bytes = len(items), len(raw)
+        # 6) 标记挂起编辑（在 API 真正接受本次请求前，save_transcript() 绝不会覆写 transcript.last_good.json）。
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail and not append_view else ""
         self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
+        # 7) 估算编辑后上下文 token 数：若发包前连续编辑两次，第二次以第一次的估算值 `context_est` 为基数接力缩放，
+        #    直到下一次真实 API 响应返回 usage 后由 account() 清空 `context_est`。
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
@@ -1421,14 +1542,19 @@ class Agent:
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed)
 
-    # 双哈希跨进程同步协议（巧妙区分“另一个 FreeHand 进程推进了会话” vs “人类手工编辑了 transcript.json”）：
-    # 场景：用户可能同时开着终端 CLI 与 Web UI 连接到同一个会话目录。
-    # - 情况 A（另一进程跑完了一轮）：那个进程会同时把新 `transcript.json` 和对应新哈希写入 `.state/meta.json`；
-    #   此时满足：`meta.transcript_sha != self.transcript_sha` 且 `sha(disk transcript.json) == meta.transcript_sha`。
-    #   本进程静默 `load_state()` 追平进度并返回 True，**不会**误当成人工编辑去触发 edit 审计或设置 edited_pending。
-    # - 情况 B（人类或外部工具手工改了 `transcript.json`）：人类不会去改 `.state/meta.json`，
-    #   此时 `sha(disk transcript.json) != meta.transcript_sha`（或 `theirs == self.transcript_sha`）。
-    #   本方法返回 False，留给紧接着调用的 `load_transcript_if_edited()` 按“人工编辑”流程审计并开启回滚保护！
+    # 双哈希跨进程同步协议（在持有 `_session_lock` 后调用，用于区分“他进程推进” vs “人工编辑”）：
+    # 场景：终端 CLI（进程 A）和浏览器 Web UI（进程 B）同时打开同一个会话目录，初始哈希均为 H0。
+    # 看三种磁盘状态对照表（记本进程内存哈希 = mine，meta.json 里哈希 = theirs，磁盘 transcript.json 哈希 = disk_sha）：
+    #   1) 无人改动：mine == H0, theirs == H0, disk_sha == H0
+    #      -> `theirs == mine`，直接返回 False（无需同步）。
+    #   2) 进程 B 跑完了一轮：进程 B 会通过 save_transcript() + save_meta() 把两处一起更新为 H1：
+    #      mine == H0, theirs == H1, disk_sha == H1（theirs != mine 且 disk_sha == theirs）
+    #      -> 确认是“合法的另一 FreeHand 进程推进了会话”，调用 load_state() 静默追平并返回 True，
+    #         不会误触发 transcript_edit 审计，也不会把正常新回合标记为待回滚的 edited_pending！
+    #   3) 人类用编辑器改了 transcript.json（或进程 B 推进到 H1 后，人类又手改成了 H2）：
+    #      - 人类直接改：mine == H0, theirs == H0, disk_sha == H2 -> `theirs == mine` 返回 False；
+    #      - B 推进后人类又改：mine == H0, theirs == H1, disk_sha == H2 -> `disk_sha != theirs` 返回 False！
+    #      -> 两种情况均交由紧随其后的 `load_transcript_if_edited()` 按“人工编辑”审计并开启回滚底片保护。
     def sync(self) -> bool:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
@@ -1578,11 +1704,18 @@ class Agent:
         self.log(f"{message} {detail}")
         self.observe("transport_fallback", message=message, detail=detail[:2000])
 
-    # 执行单次底层 API 发送，确保 calltrace 闭环与推理摘要事务性：
-    # - 发包前清空单次尝试的瞬态字段（`_req` / `_summary` / `_pending_summaries` / `_response_started` / `_last_transport`）；
-    # - 无论成功还是抛出任何异常（含 Cancelled），都会通过 `_outcome()` 在 calltrace 中补齐配对的 response 记录；
-    # - 只有请求真正成功返回，才将本次尝试流式缓冲下来的 `_pending_summaries` 写入 `journal.jsonl`，
-    #   确保中途断线重试的半截推理摘要绝不会重复或残留进对话日志。
+    # 执行单次底层 API 发送（三层重试的最内层原语），核心保证三件事：
+    # 1) 瞬态字段清零：每次尝试前把 `_response_started=False`、`_last_transport="http"`、`_req=None` 归位。
+    #    这两个标志决定异常归属哪一层重试：
+    #      - provider 一旦收到响应头或完成 WS 握手，就会置 `_response_started = True`；
+    #      - 若走 WebSocket，会置 `_last_transport = "websocket"`；
+    #    归位防止上一次尝试的标志污染本次尝试的路由判断！
+    # 2) calltrace 必闭环：用 `except BaseException`（连同 Cancelled / KeyboardInterrupt 一并捕获）确保
+    #    只要发过包（`self._req is not None`），外部 trace 里必然有一条配对的 `_outcome(False, ...)` 结局记录。
+    # 3) 推理摘要事务性（防重试脏日志）：流式收到的 reasoning summary 在 `_on_stream` 里只先缓存在
+    #    `_pending_summaries`，直到整次调用完整成功返回才刷进 `journal.jsonl`。
+    #    示例：第 1 次尝试吐了一半思考摘要就断链重试，第 2 次成功——重开会话加载 journal 时只会看到第 2 次的完整思考，
+    #    绝不会出现“两段重叠的半截思考”。
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
         self._req, self._summary = None, ""
@@ -1605,15 +1738,21 @@ class Agent:
         self._pending_summaries = []
         return out
 
-    # Layer 1 请求级重试循环（处理 HTTP 5xx 与响应开始前的瞬态网络错误）：
-    # 关键边界与特判：
-    # 1. HTTP < 500（如 400/401/429）、命中 `NON_RETRYABLE_CODES`、或被 `_is_overflow()` 识别为伪装成 5xx 的上下文溢出
-    #    （真实案例：Apple `fm serve` 会把 context overflow 报 5xx）时，立即原样上抛给 Layer 2 / run_turn 处理；
-    # 2. 429 刻意不在 Layer 1 消化，而是交给 Layer 2 统一结合 `rate_limit` 错误码与 `Retry-After` 决策；
-    # 3. `SSLCertVerificationError` 属于配置/证书信任错误，重试毫无意义，立刻转 ModelError(0) 失败；
-    # 4. 如果 `self._response_started` 已为 True（说明连接已成功并开始下发 SSE/WS 数据后才断掉），
-    #    立即转为 `StreamInterrupted` 升级到 Layer 2 流级重试（从而允许触发 WebSocket -> HTTPS 降级）；
-    # 5. 本机地址拒连（`refused_here`）最多试 `LOCAL_REFUSED_TRIES` 次即快速放弃，不浪费时间也不进入无限重连。
+    # [Layer 1：请求级重试循环]（预算：`request_max_retries`，默认重试 4 次 / 最多 5 次尝试；指数退避约 0.2s -> 0.4s -> 0.8s -> 1.6s，含 ±10% jitter）
+    # 职责定位：只处理“请求还没开始吐数据前”的短瞬故障——服务端 5xx 与首包前的网络抖动。
+    # 5 个关键放行/升级边界（决定哪些错留在本层消化，哪些错必须立刻上抛给 Layer 2/3）：
+    #   1) HTTP < 500（400/401/403/404/408/409/429）、永久错误码、或“伪装成 5xx 的上下文溢出”
+    #      （真实案例：Apple `fm serve` 超窗会报 5xx）-> 原样 raise，绝不白等重发；
+    #      注意 429 刻意不在 Layer 1 消化，因为 429 可能是欠费（insufficient_quota）也可能是限流，
+    #      统一交给 Layer 2 结合 `rate_limit` 错误码与 `Retry-After` 决策。
+    #   2) 5xx 用光本层 4 次后（`attempt == limit`）-> 原样 raise 给 Layer 2：若响应带了 `Retry-After` 头，
+    #      Layer 2 还会尊重服务端建议再给一轮机会；没带则直接放弃。
+    #   3) `SSLCertVerificationError` -> 证书/代理配置错，重试无意义，立刻转 ModelError(0) 失败。
+    #   4) `self._response_started == True` 时遇到网络错 -> 说明已经拿到响应头/完成 WS 握手、是在读流中途断的！
+    #      立刻转成 `StreamInterrupted` 升级到 Layer 2（只有升级到 Layer 2，WebSocket 耗尽重试后才能触发降级 HTTPS！）。
+    #   5) 本机地址拒连（`refused_here`，如 localhost:11434 没起 Ollama）-> 最多快速尝试 3 次（`LOCAL_REFUSED_TRIES`，即初试 + 2 次重试）
+    #      就直接 `_gave_up(local=True)`，因为等再久本地服务也不会自己启动；
+    #      而远程地址建连失败用光本层 4 次重试后原样 raise 给 Layer 3 进入无上限断网等待。
     def _send_request(self, token: str | None, kind: str) -> dict[str, Any]:
         limit = self._retry_limit("request_max_retries")
         for attempt in range(limit + 1):
@@ -1708,8 +1847,22 @@ class Agent:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
 
-    # 模型调用总控（统筹 Layer 2 流/限流重试、Layer 3 远程断网无限等待、以及 WebSocket -> HTTPS 降级）：
-    # 每次外层循环都会重新读取 credentials()，允许长时间断网/限流恢复期间热更新环境变量或 auth.json 里的密钥。
+    # [Layer 2 + Layer 3 总控 & WebSocket -> HTTPS 降级阀门]
+    # 三层重试协作全景（预算各自独立，退避时间共享可选的 `retry_budget_s` 上限）：
+    #   Layer 1 (_send_request, request_max_retries=4) ：首包前 HTTP 5xx 与瞬态网络抖动（0.2s 起步指数退避）
+    #   Layer 2 (本函数 retries, stream_max_retries=5) ：建流后的断链/卡死/流内错、408/409、限流 429、带 Retry-After 的 5xx
+    #   Layer 3 (本函数 connection_retries, 无上限)    ：远程真断网（DNS/路由/建连失败），5s->10s->20s->40s->60s 封顶
+    #
+    # 为什么每次 while 循环都重新调 `self.credentials()`？
+    #   如果会话卡在长达几十分钟的限流或断网重试里，用户在另一窗口 `freehand login` 更新了 auth.json，
+    #   下一轮重试就能无缝用上新凭据，无需重启会话。
+    #
+    # WebSocket -> HTTPS 双路径降级全貌（与 providers.py 配合）：
+    #   - 路径 A（providers.py 握手即失败）：企业代理/防火墙拦截 WS 升级或直连 TCP -> `providers.send()` 当场
+    #     调 `agent.fallback_http()` 置 `_ws_off=True`，本次调用直接切 HTTPS 重试，零浪费流重试预算；
+    #   - 路径 B（本函数底部阀门）：WS 握手成功了（`_last_transport=="websocket"`），但反复在流中途断链/报错，
+    #     耗尽全部 5 次 `stream_max_retries` -> 触发 `fallback_http()` 永久关闭本会话 WS，并把 `retries` 归零，
+    #     让 HTTPS 通道享有全新完整的 5 次流重试预算！
     def call_model(self) -> dict[str, Any]:
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
@@ -1735,8 +1888,12 @@ class Agent:
                 last = ModelError(exc.status, exc.body)
                 if last.code in NON_RETRYABLE_CODES:
                     raise last from None
-                # HTTP 5xx 已在 Layer 1 用完 request_max_retries；此处仅放行：
-                # 408(超时) / 409(冲突) / 明确为限流码的 429 / 或服务端明确给了 Retry-After 头的 429/5xx。
+                # 为什么 429 不能无脑重试？因为 OpenAI/代理有时会对“账号欠费”返回 HTTP 429 + code=insufficient_quota！
+                # 上面先用 NON_RETRYABLE_CODES 拦住欠费 429，此处再精确放行：
+                #   - 408(请求超时) / 409(并发冲突)；
+                #   - 明确带限流错误码（rate_limit_exceeded / rate_limit_error）的 429；
+                #   - 服务端显式给了 Retry-After 头的 429 或 5xx（5xx 已用光 Layer 1 预算，仅有服务端明确建议才给 Layer 2 机会）。
+                # 其他 4xx（400/401/403/404/413/422）与无 Retry-After 的 5xx 直接 `_gave_up` 交给 run_turn 处理。
                 # HTTP 5xx has already used its request retries. Only server advice permits another batch.
                 rate_limit = last.code in ("rate_limit_exceeded", "rate_limit_error")
                 if not (exc.status in (408, 409) or (exc.status == 429 and rate_limit)
@@ -1772,8 +1929,12 @@ class Agent:
                     raise self._gave_up(exc, local=True) from None
                 if not network_error(exc):
                     raise
-                # Layer 3：远程真断网（DNS/路由/建连失败）进入无上限重连（5s 起步指数增长，60s 封顶），
-                # 让笔记本合盖/切 Wi-Fi/重连 VPN 后会话能自动续命，无需用户重新提交。
+                # [Layer 3：远程真断网无上限重连]（注意用的是独立的 `connection_retries`，不消耗 Layer 2 的 `retries`！）
+                # 场景推演：笔记本合盖/切 Wi-Fi/VPN 掉线，DNS 解析或建连报错（`connection_failure(exc) == True`）：
+                #   1) 先在 Layer 1 快速重试 4 次（初试 + 4 次约 0.2s/0.4s/0.8s/1.6s 退避，共 5 次尝试、总计 ~3s 消化短暂闪断）；
+                #   2) 闪断没恢复 -> 冒泡到本层 Layer 3，以 5s -> 10s -> 20s -> 40s -> 60s -> 60s... 持续等待，
+                #      UI 收到 `waiting_for_network=True` 提示“等待网络恢复”，直到网络通畅或用户按 Esc 取消。
+                # 对比：普通超时（TimeoutError）不是 connection_failure，走下面的 Layer 2 有上限重试（默认 5 次）。
                 # Timeouts have a bounded stream budget; a lost network can recover without a new user turn.
                 if connection_failure(exc) and self.cfg.get("unbounded_connection_retries", True):
                     wait = min(CONNECTION_RETRY_DELAY_S * 2 ** min(connection_retries, 4), 60.0)
@@ -1786,8 +1947,11 @@ class Agent:
                 raise
             self._check_cancel()
             if retries >= limit:
-                # 传输降级阀门：若当前是在 WebSocket 传输上耗尽全部流重试，则永久关闭 WS 并切回 HTTPS，
-                # 同时将 `retries` 归零，让 HTTPS 通道享有完整的 `stream_max_retries` 预算（先尊重 retry_after）。
+                # [WebSocket -> HTTPS 传输降级阀门]（对应上文“路径 B”）：
+                # 示例：WS 握手成功但网关每隔几秒就强断 WS 帧，连续 5 次 StreamInterrupted 耗尽 `retries == limit`：
+                #   1) 若最后一次失败带了 `retry_after`，先按要求等完，避免切到 HTTPS 瞬间撞限流；
+                #   2) 调 `fallback_http()` 置 `_ws_off = True`（本会话后续回合全部直走 HTTPS，不再反复踩 WS 坑）；
+                #   3) 重置 `retries = 0` 并 `continue`，给全新的 HTTPS 通道一整套 5 次重试预算！
                 if getattr(self, "_last_transport", None) == "websocket" and not getattr(self, "_ws_off", False):
                     if retry_after is not None:
                         if not self._backoff(retry_after, reason, retries, status, detail, max_retries=limit):
@@ -1823,15 +1987,20 @@ class Agent:
         return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
 
     # 四维账本核算（普通输入 / 缓存读取 / 缓存写入 / 输出）与 Prompt Cache 保活止损判定：
-    # 1. `plain = max(inp - cached - written, 0)`：provider 上报的 `input_tokens` 已经包含缓存读/写部分，
-    #    必须扣除后才按普通 input 单价计费，否则会重复算钱；`cache_write` 未单列时回退到 `input` 单价；
-    # 2. 兜底顺序：优先本地四维单价表 -> 其次网关在 usage 中直接回报的 `cost_usd` -> 两者皆无则计 0 并永久置
-    #    `cost_known = False`（防止未知定价绕过 `max_cost_usd` 熔断）；
-    # 3. `keepalive=True` 专用分支（Anthropic 缓存保活探测回包）：
-    #    - 仅当 `cached >= _last_cache_tokens` 且 `written == 0` 且 `out == 0` 才算完美命中（hit）；
-    #    - 止损规则：只要发生哪怕一丁点缓存重写（written > 0）、未完全命中或意外产出输出，说明前缀已经飘移或
-    #      重写代价高于收益，立刻把 `self._last_wire = None` 停掉本次命令剩余期间的全部保活刷新！
-    #    - 保活探测不计入 `model_calls`、不覆盖 `last_context_tokens`、也不清 `context_est`。
+    # 1) 为什么必须 `plain = max(inp - cached - written, 0)`？
+    #    provider 归一化上报的 `input_tokens` 是总输入（已包含 cached 和 written）；必须先扣掉这两块
+    #    再按普通 input 单价算钱，否则同一批 token 会被重复计费。
+    # 2) 定价兜底顺序：本地四维单价表 -> 网关回报的 `usage.cost_usd` -> 均无则计 0 并置 `cost_known=False`
+    #    （确保开启 `max_cost_usd` 时宁停勿猜）。
+    # 3) `keepalive=True` 专用回包分支（严格止损 + 账目隔离）：
+    #    - 为什么 `hit` 要同时满足 `cached >= _last_cache_tokens` 且 `not written` 且 `not out`？
+    #      * `written > 0`：说明缓存已经过期或前缀飘移，这发保活反手触发了高价重写（一次重写抵 10+ 次读取）；
+    #      * `cached < _last_cache_tokens`：缓存只命中了半截；
+    #      * `out > 0`：说明代理忽略了 `max_tokens=0` 真的生成了回复！
+    #      命中任意一条就立刻 `self._last_wire = None`，彻底止损、停掉本命令剩余期间的全部保活。
+    #    - 为什么记完 `cost_usd` 和 `cache_keepalives` 就提前 `return`？
+    #      保活探测要如实计入总花费（保证 `max_cost_usd` 诚实），但不是真正的对话轮次，因此不增加
+    #      `model_calls`、不覆写 `last_context_tokens`，也不清空挂起编辑的 `context_est`。
     def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
         u = resp.get("usage") or {}
         inp = int(u.get("input_tokens") or 0)
@@ -1881,9 +2050,12 @@ class Agent:
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
 
-    # 费用上限熔断检查（不变式 4 的落地）：
-    # 如果配置了 `max_cost_usd` 但 `cost_known` 为 False（之前调用过未知定价模型，或崩溃丢过账本），
-    # 拒绝继续运行并明确告知不能通过事后补价格追回历史欠账，必须用剩余预算开新会话——安全优先于放行。
+    # 费用上限熔断检查（不变式 4“诚实计费、宁停勿猜”的落地）：
+    # 为什么必须先查 `not cost_known` 再查 `cost_usd >= limit`？
+    #   示例：前 3 轮用了未收录定价的自建模型（`cost_known` 被永久置 False，账面 `cost_usd` 停在 $0.00），
+    #   第 4 轮用户补配了 `max_cost_usd=5.0` 和 `pricing_per_token`。此时历史欠账已无法倒推，
+    #   若只看账面 `$0.00 < $5.0` 放行就会失控超支；直接熔断并要求用户用剩余预算另开新会话。
+    # 注：在 run_turn 每轮发包**前**检查，因此最后一轮正常跑完后可能略微超过 limit，下一轮前立即刹停。
     def _budget_stop(self) -> str | None:
         limit = self.cfg.get("max_cost_usd")
         if limit is None:
@@ -1996,16 +2168,29 @@ class Agent:
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
-    # 等待 bash 子进程结束；在等待期间，对支持缓存保活的 Anthropic 会话自动执行“带经济学止损的 Prompt Cache 续期”：
-    # 痛点：Anthropic 的 prompt cache 有效期是 5 分钟（300s）。当编译、下载或大测试套件跑超过 5 分钟时，
-    # 缓存会过期，下一次模型调用就得按高价 `cache_write` 重新把几十万上下文全写一遍。
-    # 续期经济学（止损线）：
-    # - 前置条件：有上一轮 `tool_use` 精确请求快照 `_last_wire`、`0 < cache_keepalive_s < 300`、且 `0 < read < write`；
-    # - 盈亏平衡点 `stop_at = 当前累计花费 + last_cache_tokens * (write - read)`：
-    #   每次刷新都要付 `last_cache_tokens * read` 的读缓存费；若本次刷新后累计花费已达到 `stop_at`（说明持续保活
-    #   已经花得跟“干脆过期后重写一次”一样贵了），或者逼近 `max_cost_usd`，或者距离上次刷新已 `>= 300s`（缓存已过期，
-    #   再刷反而花冤枉钱触发重写），立刻停止保活，专心等命令结束！
-    # - 如果剩余超时时间小于下一次保活间隔（`due >= deadline - now`），命令马上到点也无需白花钱刷新。
+    # 等待 bash 子进程结束；期间对 Anthropic 会话自动执行“带严格盈亏止损的 Prompt Cache 续期”：
+    # 背景痛点：Anthropic 的 Prompt Cache TTL 只有 5 分钟（300s）。编译/大测试/下载若跑超 5 分钟，
+    # 缓存过期会导致下一轮按高价 `cache_write` 重新写一遍整段上下文。
+    #
+    # 盈亏平衡公式推导（为什么 `stop_at` 里是 `write - read` 而不是 `write`？）：
+    #   记缓存体量为 N token，保活 k 次后命令结束、进入下一轮真实请求：
+    #     - 方案 A（保活 k 次）：k 次保活读缓存 + 下一轮真实请求读缓存 = (k + 1) * N * read
+    #     - 方案 B（躺平过期） ：保活花 $0      + 下一轮被迫重写缓存   = N * write
+    #   方案 A 严格省钱 <=> k * N * read < N * (write - read)！
+    #   具体数值示例（以 claude-opus-4-6 为例：read=$0.50/M, write=$6.25/M，N=100k tokens，初始花费 $1.00）：
+    #     - 每次保活费 = 100k * $0.50/M = $0.05；过期重写一次 = $0.625；保活净省差价 = $0.625 - $0.05 = $0.575；
+    #     - `stop_at = $1.00 + $0.575 = $1.575`：
+    #       * 第 1~11 次保活（覆盖 4~44 分钟）：累计保活费 $0.05~$0.55，after <= $1.55 < $1.575 -> 划算，继续保活！
+    #       * 第 12 次保活（第 48 分钟）：after = $1.60 >= $1.575 -> 立刻停刷！因为 12 次保活 $0.60 + 下一轮读取
+    #         $0.05 = $0.65，已经比直接放它过期再重写一次（$0.625）更贵了。
+    #
+    # 四个时间细节（每一行都防真实生产坑）：
+    #   1) `_cache_t0` 起点是上一轮**发包前**（见 providers.py `started = time.monotonic()`），因为模型生成
+    #      tool_use 本身耗掉的 40s 也算在 300s TTL 内，所以 `due` 会自动扣除生成耗时（如 240-40=200s 后即刷新）；
+    #   2) `due >= deadline - now`：若命令还有 100s 就超时强杀了，离下次保活还要 200s，没必要进保活逻辑；
+    #   3) `now - _cache_t0 >= 300`：若笔记本中途休眠/系统卡顿导致醒来时早已超过 5 分钟，缓存已死，
+    #      此时绝不能再发保活（发了反而花冤枉钱买一次无用的 cache_write）；
+    #   4) 每次只等 `due` 秒后醒来检查并刷新，最后一次跳出循环后用剩余时间 `deadline - now` 正常 wait 子进程。
     def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
         deadline = time.monotonic() + timeout
         interval = self.cfg.get("cache_keepalive_s")
@@ -2042,14 +2227,20 @@ class Agent:
                 self.log(f"prompt cache keep-alive failed ({exc.__class__.__name__})")
         return _osutil.wait(p, timeout=max(0.0, deadline - time.monotonic()))
 
-    # 执行单次非阻塞式 Prompt Cache 保活探测（调用 Anthropic `max_tokens=0`）：
-    # 并发与响应性铁律：
-    # 1. 保活网络请求放在独立 daemon 线程执行，主线程仅做 50ms 粒度轮询；
-    # 2. 只要 bash 子进程提前退出（`p.poll() is not None`）、命令超时 deadline 到期、或用户触发 cancel，
-    #    主线程立刻跳出循环并在 `finally` 中通过 `tracker.abort()` 强行关闭保活请求的底层 socket——
-    #    **一个卡死的保活请求绝不允许拖慢命令回收、超时强杀或用户取消**；
-    # 3. 只有主线程修改 `self.meta` / 调用 `account(keepalive=True)`，避免后台线程与主循环竞争状态；
-    # 4. 若网关/上游返回 400/404/422（不支持 `max_tokens=0`），置 `_keepalive_off = True` 本会话永久关闭保活。
+    # 执行单次非阻塞式 Prompt Cache 保活探测（向 Anthropic 发送与上一轮逐字节一致的 `_last_wire` + `max_tokens=0`）：
+    # 4 条并发与容错铁律：
+    #   1) 保守重置计时起点：`self._cache_t0 = time.monotonic()` 写在发请求**之前**而非返回之后，
+    #      确保网络往返耗时也被保守计入下一次 300s TTL 窗口，不会算晚导致缓存刚好过期。
+    #   2) 主线程 50ms 轮询 + 强断网防拖慢（核心响应性保障）：
+    #      网络请求丢给 daemon 子线程跑，主线程每 50ms 检查三件事——命令是否超时（left<=0）、用户是否按 Esc
+    #      （_cancel）、bash 子进程是否刚好跑完（p.poll() is not None）。
+    #      示例：第 240s 刚发出保活探测，网关卡死 30s，但第 241s bash 命令就跑完了 -> 主线程 50ms 内察觉并 return，
+    #      `finally` 立刻调 `tracker.abort()` 强杀保活 socket，把命令结果秒还给模型，绝不傻等 30s 网络超时！
+    #   3) 单写者原则防状态竞态：子线程只写局部闭包变量 `usage`/`status`，绝不碰 `self.meta`/`self.journal`；
+    #      只有主线程确认 worker 正常结束后，才调用 `self.account(..., keepalive=True)` 记账。
+    #   4) 区分“协议不支持”与“偶发网络抖动”：
+    #      - 400 / 404 / 422：说明上游代理不支持 `max_tokens=0` 或 beta 端点 -> `_keepalive_off = True` 本会话永久关闭；
+    #      - 5xx / 网络超时：仅清空本次命令的 `_last_wire = None`，下一轮新的 tool_use 仍可重新尝试保活。
     def _refresh_cache(self, p: subprocess.Popen, deadline: float) -> None:
         # Only the command's owner updates the session. A stalled request must never delay killing the process.
         wire, refresh = self._last_wire, self.provider.keepalive
@@ -2084,9 +2275,12 @@ class Agent:
             return
         self.account({"usage": usage}, keepalive=True)
 
-    # 会话目录级非阻塞独占锁（`.state/session.lock` + `fcntl.flock(LOCK_EX | LOCK_NB)`）：
-    # 防止两个 FreeHand 进程（例如终端 CLI 与 Web UI，或两个并行脚本）同时对同一会话跑 turn 把 transcript.json 写花；
-    # 抢不到锁立即抛 `SessionBusy` 快速失败（不阻塞等死），并且操作系统会在进程崩溃退出时自动释放 flock。
+    # 会话目录级非阻塞独占锁（当前 kernel 为 POSIX `fcntl.flock(LOCK_EX | LOCK_NB)`，由 osutil 封装以保持上游跨平台接口签名）：
+    # 为什么选“非阻塞 flock”而不是阻塞等待或写 PID 锁文件？
+    #   1) 崩溃零残留：若进程被 `kill -9` 或断电强杀，OS 内核会在文件描述符关闭时自动释放 flock，
+    #      永远不会出现传统 `.pid` 锁文件导致的“僵尸死锁，必须手工删锁文件才能重启”；
+    #   2) 快速失败不排队：若 CLI 正在跑第 5 轮，Web UI 也点了发送，立刻抛 `SessionBusy` 提示“会话正忙”，
+    #      而不是傻等十几分钟或者并发写盘把 transcript.json / meta.json 互相覆盖写花。
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
@@ -2110,7 +2304,12 @@ class Agent:
     # 会话生命周期（start / run / submit / interrupted / finish）与核心 ReAct 主循环（run_turn）
     # =============================================================================================================== #
     # 拼装每轮末尾注入给模型的单行状态栏（开启 `status_line` 时）：
-    # 让模型实时感知当前上下文占用（以及距 context_window 的余量）、累计花费与耗时，从而自主决定何时裁剪 transcript.json。
+    #   示例输出：`[harness] turn 7 | context 142,300 / 200,000 tokens | total in 510,200 (cached 380,000) out 18,400 | $1.24 | 6.3 min elapsed`
+    #   设计用意：
+    #     1) 让模型直观看到上下文水位与窗口余量，从而自主决定何时用 bash 裁剪旧历史，避免撞上 context_full；
+    #     2) 当 `cost_known` 为 False 时刻意省略金额字段，绝不把虚假的 `$0.00` 喂给模型误导其费用判断；
+    #     3) `run_turn` 在回合末落盘前就提前把它 append 进 `self.items`，既让磁盘 transcript.json 与下次发包内容
+    #        严格一致，又让它在模型下轮回复前已经处于稳定前缀中。
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
@@ -2217,15 +2416,20 @@ class Agent:
         return bool(self.items) and self.meta.get("status") == "error" and self.meta["turn"] == turn
 
     # 交互式多轮提交总入口（支持新消息 `str` 或失败重发 `Resume(turn)`）：
-    # 严格的状态与锁顺序保证了极高的多进程/多线程可靠性：
-    # 1. 全程持有 `_session_lock()`；
-    # 2. 进锁第一件事就 `self.sync()`：这样就算紧接着发现已被 cancel，收尾写盘时基于的也是磁盘最新状态，不会回退他进程进度；
-    # 3. 采纳回合间的人工编辑（如 `/context`），再校验 `Resume(turn)` 是否仍然有效（防止点击按钮到进锁期间他进程已推进）；
-    # 4. 提前落盘用户消息（并标记 `status = "running"`、`started = True`），保证哪怕第一次发包就断网或崩掉，消息也已安全持久化；
-    # 5. 捕获 `Cancelled / KeyboardInterrupt` 时，必须在**释放 `_session_lock` 之前**执行 `on_cancel / self.interrupted()`
-    #    补齐未闭合 tool_result 并落盘——否则一旦先放锁，另一个进程立刻启动新 turn，本进程事后再写盘就会把对方覆盖掉！
-    # 6. 捕获其他意外异常：若尚未进入正式执行（`not started`，例如过期的 Resume），直接原样抛出不覆盖上次会话结果；
-    #    若已开始执行，则把错误收敛为简短文案落盘到 `status="error"`，绝不把杂乱的 SDK 内部 traceback 塞进对话历史。
+    # 这里的“锁内步骤顺序”暗藏三处专门防跨进程覆写/陈旧操作的竞态设计：
+    # 1) 为什么进 `_session_lock` 第一件事就是 `self.sync()`（甚至早于 `_check_cancel()`）？
+    #    反例推演：进程 B 刚把会话推进到 Turn 5；进程 A（还停在 Turn 4）准备提交，进锁瞬间就被用户 cancel。
+    #    如果先 `_check_cancel()` 再 sync，except 分支里的 `interrupted()` 会把进程 A 内存里过时的 Turn 4
+    #    写回磁盘，直接把进程 B 辛辛苦苦跑完的 Turn 5 抹掉！先 sync() 追平再查 cancel，彻底堵死回退竞态。
+    # 2) 为什么 `Resume(turn)` 要在 sync() 之后做乐观锁校验 `can_resume(text.turn)`？
+    #    示例：Web UI 看到 Turn 3 报错显示“重试”按钮；用户点按钮前，终端 CLI 已经修复并推进到 Turn 4。
+    #    Web UI 进锁 sync() 后发现当前已是 Turn 4 != 3，立刻拒收过期 Resume 且 `started=False` 原样抛错，
+    #    绝不会把 Turn 4 的正常结果错覆写成 error。
+    # 3) 为什么 `interrupted()` 必须在**释放 `_session_lock` 之前**执行？
+    #    反例推演：如果先退出 `with self._session_lock()` 放锁、再在调用方调 `interrupted()` 补 tool_result 并落盘：
+    #    放锁到写盘的毫秒空隙里，进程 B 抢到锁跑起了 Turn 6，随后进程 A 迟到的 `save_transcript()` 落盘，
+    #    直接把进程 B 的 Turn 6 冲掉！把清理动作死死包在锁内，保证放锁时磁盘永远是一致且闭合的。
+    # 4) 提前落盘用户消息（`started = True`）后再进 `run_turn()`，保证哪怕首包断网或崩溃，用户消息已持久化。
     def submit(self, text: str | Resume, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, interactive: bool = True) -> tuple[str, str]:
         """Submit a new message or resume a failed call. Returns (status, summary or reply text).
@@ -2309,8 +2513,9 @@ class Agent:
         condition is reached."""
         # A session can move between an interactive interface and a headless script.
         self._interactive = interactive
-        # 用 `start_turn` 记录本次 submit/run 的起始轮次：会话总 turn 号跨多轮保持单调递增，
-        # 但 `max_turns` 限制的是“单次用户提交/单次运行”允许的迭代步数。
+        # 用 `start_turn` 记录本次 submit/run 的起始轮次：
+        #   示例：历史会话已累计跑到 turn=12，配置 `max_turns=20`；本次新提交把 `start_turn=12`，
+        #   允许本轮从 turn 13 跑到 turn 32（跑满 20 步才触发 `stopped_max_turns`），同时保持全局 turn 号单调递增。
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -2323,7 +2528,11 @@ class Agent:
             if reason := self._budget_stop():
                 return "stopped_max_cost", reason
             self._check_cancel()
-            # ---- [2] 发包前上下文整理：采纳磁盘编辑、冻结历史/离线编辑的本地图片、刷入 notes、消费收件箱 ----
+            # ---- [2] 发包前上下文整理（严格四步：热重载编辑 -> 冻结本地图 -> 刷入 notes -> 消费 inbox 并先落盘） ----
+            # 细节联动：
+            #   1) `_images.capture(self)` 把离线编辑/旧历史里引用的本地图片路径冻结为内容快照，防止后续文件被删/改；
+            #   2) `_append_user()` 在 `edited_pending=True` 时会自动把每条新入队的 `pending` 消息也挂进 `_edit_tail`：
+            #      这样即使紧接着发包触发“坏编辑回滚”（自愈分支 1），这些刚送达的用户排队消息也不会随回滚丢失！
             self.load_transcript_if_edited()
             # Older histories and offline edits may still refer to local files. Freeze them before the first send.
             frozen = _images.capture(self)
@@ -2334,8 +2543,10 @@ class Agent:
             pending = self.take_pending()
             for text, images in pending:
                 self._append_user(text, images)
-            # 先落盘再通过 observe("delivered") 告知 UI“已送达”：确保用户看到消息已投递后，
-            # 即使紧接着模型请求失败或进程重启，该消息也一定已安全持久化在 transcript.json 里可供恢复。
+            # [先落盘再 delivered 事务边界]：
+            #   示例：模型跑 bash 期间用户在交互界面排队发了“顺便把单测也跑了”。上层收到 `delivered` 事件后就会把该消息
+            #   从“待发队列”移入正式对话区。如果先发 `delivered` 再发包而未落盘，一旦下一行 `call_model()` 断网或崩溃，
+            #   用户以为已经送达的消息重启后就会凭空蒸发！先 save_transcript + save_meta 再广播 delivered，彻底消除丢消息窗口。
             # Once a message is shown as delivered, a failed request must be resumable even after a restart.
             if pending:
                 self.save_transcript()
@@ -2355,19 +2566,37 @@ class Agent:
             try:
                 resp = self.call_model()
             except ModelError as exc:
-                # ---- [4] ModelError 精细分流：2 个立即终止分支 + 4 个自动原地自愈分支 ----
-                # 直出分支 1：reasoning_effort / effort 参数不被当前模型支持（配置错而非历史错，改历史/删思考无用）。
+                # ---- [4] ModelError 精细分流：2 个前置直出 + 4 个原地自愈（顺序有严格因果依赖！） ----
+                # 为什么这 6 个分支按此顺序排列，且绝不会死循环？
+                #   1) 排序原则：先拦住“改历史也救不了的配置/超窗错误”，再优先走“代价最小、精度最高”的精确回滚
+                #      （自愈 1），最后才依次做“补孤立配对 -> 剥全量图片 -> 剥全量加密思考”的定向清洗。
+                #   2) 防死循环不变式（单调消耗）：每个自愈分支生效一次后，对应前置条件立刻归零：
+                #      自愈 1 把 edited_pending 置 False；自愈 2/3/4 均返回“实际修复/删除条数”，
+                #      若重发后仍报同错，下次返回 0（Falsy）自动穿透到底部 `return "error"`，绝不无限 continue。
+                #
+                # [前置直出 1] reasoning_effort / effort 参数校验失败（必须排在自愈 1 和自愈 4 之前！）：
+                #   示例：切到不支持 `reasoning_effort="xhigh"` 的模型，API 报：
+                #     HTTP 400: "Unsupported value 'xhigh' for reasoning_effort"
+                #   若排在后面，报错里的 `400` 和 `reasoning` 会被自愈 1 误回滚合法编辑，或被自愈 4 误清空思考历史，
+                #   且重发依然报错。放最前面一刀切直接止损。
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
-                # 直出分支 2：上下文窗口彻底溢出，明确上报 `context_full` 供上层提示用户或触发外部压缩。
+                # [前置直出 2] 上下文窗口彻底溢出：补配对/剥图片/剥思考无法系统性解决超窗，直接上报 `context_full`。
                 if _is_overflow(exc):
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                # 自愈分支 1（坏编辑自动回滚）：当存在未验收编辑且 API 明确拒绝了它、且存在安全底片时，
-                # 还原为 `last_good + _edit_tail`（既撤回坏编辑，又保住本轮期间新增的用户消息/尾巴），
-                # 附上 API 原话告诉模型错在哪里，然后立刻重发。
+                # [自愈分支 1：坏编辑自动回滚] —— 必须排在自愈 2/3/4 之前，代价最小、精度最高
+                #   触发条件：存在未验收编辑（edited_pending=True）+ API 明确拒收该编辑（rejects_transcript_edit：
+                #   覆盖 HTTP 400、带 messages[i]/input[i] schema 诊断的 HTTP 422、以及 HTTP 200 流内工具配对校验错）
+                #   + 磁盘存在最近一次被 API 接受的安全底片 `.state/transcript.last_good.json`。
+                #   示例：模型在 bash 里裁剪 transcript.json 时不小心删掉了某条 function_call 却留着它的 output，
+                #   同时本轮用户又发了新消息 U_new（保在 _edit_tail 中）。发包后 API 报 400/200 校验错：
+                #     - 恢复为 `last_good + self._edit_tail`：精准撤回那次坏编辑，且不丢本轮新消息 U_new；
+                #     - 把 API 报错原话放进 harness note 喂回模型，告诉模型刚才哪里改坏了；
+                #     - 先将 `edited_pending = False` 再 `save_transcript()`：既防止再次进本分支死循环，
+                #       又把“已恢复的历史 + 报错说明”刷新为新的 last_good 底片。
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
                     self.items = json.loads(_osutil.read_text(last_good))["items"] + self._edit_tail
@@ -2380,11 +2609,29 @@ class Agent:
                     self.save_transcript()
                     self.save_meta()
                     continue
-                # 自愈分支 2（孤立工具调用配对修复）：若历史中仍有漏配对的 tool call，原地补齐错误结果并重试。
+                # [自愈分支 2：孤立工具调用配对修复]
+                #   适用场景：没有挂起编辑（或底片缺失），但历史里仍残留“有 tool_call 无 tool_result”的断链
+                #   （例如异常中断/外部改写/跨协议转换边角），各家 API 报 HTTP 400 且命中 UNPAIRED 正则：
+                #     - Anthropic       : "`tool_use` ids were found without `tool_result` blocks"
+                #     - OpenAI Responses: "No tool output found for function call ..."
+                #     - OpenAI Chat     : "must be followed by tool messages responding to each ..."
+                #     - Gemini          : "number of function response parts ..."
+                #   `repair_tool_pairs()` 为每个未闭合 call_id 补一条合成错误结果 `NO_RESULT` 并落盘；
+                #   实际补齐条数 > 0 才 continue 重发；返回 0 说明不是漏配对（或已无孤立项），穿透到后续分支。
                 if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
-                # 自愈分支 3（毒化坏图清理）：坏图或非多模态模型遇到图片附件会永久毒化后续所有请求，
-                # 用文本占位符替换掉历史中的全部图片块后继续运行（200 流内坏图因占位符已说明原因，不再额外追加 note）。
+                # [自愈分支 3：毒化坏图清理]
+                #   为什么叫“毒化（poison）”？一旦某张损坏 PNG、超限图、或纯文本模型不支持的图片进了 self.items，
+                #   今后每一次对话甚至崩溃重启恢复都会反复撞墙导致整个会话报废。
+                #   两类触发路径：
+                #     1) HTTP 400 / 422 + 报错含 image/vision/multimodal 或命中 image_input_error()；
+                #        示例：历史里有截图，随后 `/model` 切到不支持视觉的纯文本模型，报 400 "does not support vision"。
+                #     2) HTTP 200 流内错误（StreamFailure -> ModelError(200)）+ 严格命中 image_input_error()；
+                #        示例：部分网关先回 200 建 SSE，再在流事件里报 "input_image image_url normalization error"。
+                #   自愈动作：`provider.strip_images(self.items)` 原地把历史里每张图替换为文本占位符
+                #   `[harness] an attached image was removed because the API rejected it as invalid image data]`。
+                #   细节：400/422 额外追加含报错原话与 bash 排查建议的 note；200 流内坏图因占位符已自解释不再重复加 note。
+                #   返回值 > 0 才 continue，全部清完后若再报错返回 0 自动停止。
                 image_rejected = ((exc.status in (400, 422)
                                    and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
                                         or image_input_error(exc.body)))
@@ -2401,8 +2648,13 @@ class Agent:
                     self.save_transcript()
                     self.save_meta()
                     continue
-                # 自愈分支 4（失效加密推理清理）：例如同协议切换模型（`/model`）后，旧模型的 encrypted reasoning
-                # 无法通过新模型签名校验，自动剥离全部 reasoning items 并告知模型后续跑。
+                # [自愈分支 4：失效加密推理/思考签名清理]
+                #   适用场景：同一 provider 内用 `/model` 切换模型（如 OpenAI Responses 从 gpt-6-astra 切到 gpt-6-sol，
+                #   或 Anthropic 从 claude-opus 切到 claude-sonnet）。同协议切模型不会调用 switch_api() 重转历史，
+                #   旧模型产出的 encrypted_content / thinking signature 仍留在 transcript 中；发给新模型时验签失败，
+                #   报 HTTP 400 且正文命中 reasoning / encrypted / thinking / signature / thought。
+                #   自愈动作：`provider.strip_reasoning(self.items)` 原地剥离全部历史思考块，发 note 告知模型后重发；
+                #   同样靠返回值 > 0 保证最多触发一次，绝不死循环。
                 if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
                         and self.provider.strip_reasoning(self.items)):
                     # Encrypted reasoning only verifies for the model that produced it, e.g. after /model.
@@ -2436,10 +2688,15 @@ class Agent:
             if isinstance(transformations, list) and transformations:
                 prune = getattr(self.provider, "prune_transformations", None)
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
-                # 空回复静默重试：部分上游偶尔返回 status=completed 但既无文本也无工具调用的空壳响应；
-                # 仅保留本次响应里夹带的 user 消息（如中途被 steer 进来的消息），不往上下文里塞空 assistant 回合
-                # 也不加 harness note，避免污染对话；同时对服务端已丢弃的旧 reasoning 做 prune，最多静默重试 2 次
-                # （连续 3 次空回复则报错终止）。
+                # [空回复静默自愈]（仅针对 status != "incomplete" 且无文本、无工具调用的空壳响应）：
+                #   场景：部分上游偶发返回 `status="completed", output=[]`（或只有空壳思考块）。
+                #   4 处防踩坑细节：
+                #     1) 不塞空 assistant 回合、不加 harness note：避免污染对话上下文导致模型越聊越懵；
+                #     2) 必须抢救 `role == "user"`（`kept_new`）：在 WebSocket live steering 模式下，用户在模型吐空回复前
+                #        中途插的话已经被 `self.steered()` 从 `_inbox` 核销并由 `send_ws` 放进了 `new_items`！
+                #        若这里整包扔掉 `new_items`，用户的实时插话就会彻底蒸发；只保留 user 项进 `self.items` 即可无损重试；
+                #     3) 若服务端通过 `input_transformations` 告知剔除了旧 reasoning，重试前先同步 `prune` 掉，免得下次再带出去；
+                #     4) 有界重试：最多静默重试 2 次（连续第 3 次仍为空回复则直接 `return "error"`），一旦拿到正常输出立刻清零计数。
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
@@ -2496,24 +2753,31 @@ class Agent:
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
-            # ---- [8] 回合末严格收尾顺序：先采纳 mid-turn 编辑，再同步服务端剪枝，最后刷 notes 与状态栏落盘 ----
-            # 1) 采纳模型刚刚通过 bash 亲自修改的 transcript.json（若仅尾部贴图则走 append_view 保住前缀缓存）；
+            # ---- [8] 回合末严格四步收尾（顺序有因果依赖，不可调换！） ----
+            # 1) 先采纳模型刚刚在 bash 里对 transcript.json 做的编辑（裁剪历史或尾部贴图）：
+            #    必须排在最前面，否则下面的 flush_notes / status_line 就会被磁盘旧文件覆盖，或落盘时把模型的新编辑冲掉；
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
-            # 2) 若服务端通过 input_transformations 告知丢弃了某些失效旧 reasoning，同步从本地移除（保护本轮新产出的 new_ids）；
+            # 2) 同步服务端剪枝：把 API 告知已丢弃的失效旧 reasoning 从本地移除，并用 `new_ids` 白名单保护本轮刚生成的思考块；
             if prune is not None:
                 new_ids = {
                     it["id"] for it in new_items
                     if isinstance(it, dict) and it.get("type") == "reasoning" and isinstance(it.get("id"), str)
                 }
                 prune(self.items, transformations, new_ids)
-            # 3) 先 flush_notes() 再追加 status_line，保证磁盘上的 transcript.json 精确等于下一次发给模型的内容；
+            # 3) 先把本轮积攒的 note（例如截断提示 `[harness] the model response was cut off` 或编辑加载提示）合并刷入，
+            #    再追加单行 `status_line()` 并落盘——确保磁盘上的 `transcript.json` 逐项等于下一轮发包内容，
+            #    同时让模型在下一轮开头就能看到截断原因与最新上下文水位；
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
-            # ---- [9] 结束判定：无工具调用且不是被 max_tokens 截断的回复才结束本轮；截断回复自动续跑下一轮 ----
+            # ---- [9] 结束判定 & 截断回复自动续跑 ----
+            # 示例：模型写长文件时撞上 `max_output_tokens` 被拦腰截断（`status="incomplete"`, `calls=[]`）：
+            #   - 第 [6] 步已把半截回复入库，并往 `self.notes` 写了 `cut off` 提示（且第 [8] 步已刷入 transcript）；
+            #   - 此处因为 `resp.get("status") == "incomplete"`，**不退出循环**，自动进入下一轮续跑让模型接着写完！
+            # 只有“没有工具调用”且“不是输出截断”时，才认为是模型主动收尾，返回 `"replied"`（交互式）或 `"done"`（无头模式）。
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
                 return ("replied" if interactive else "done"), reply
